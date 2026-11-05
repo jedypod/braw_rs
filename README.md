@@ -1,0 +1,84 @@
+# braw_rs
+
+Pure-Rust decoder for Blackmagic RAW (`.braw`) clips. One frame sample in,
+the sensor's coded planes out; from there, full-resolution linear camera
+RGB and, with the colour module, display-ready pixels.
+
+The format is described in `docs/format.md`. The coded planes are
+decoded bit for bit across every bitstream version and block layout that
+has been seen in the wild.
+
+```rust
+let mut clip = braw_rs::Clip::open("clip.braw")?;
+let sample = clip.read_frame(0)?;
+let frame = braw_rs::decode_frame(&sample)?;      // 12-bit luma + two chroma planes
+let meta = clip.metadata();
+let camera = meta.camera_type().unwrap_or_default();
+let params = braw_rs::camera::params(camera, frame.header.mode).unwrap();
+let rgb = braw_rs::reconstruct_rgb(&frame, &params, crop)?;   // linear camera RGB, f32
+```
+
+`examples/decode.rs` turns a frame into a 16-bit PPM in Blackmagic Film,
+scene-linear or Rec.709.
+
+## What is decoded
+
+- Container: QuickTime demux of the `brxq`/`brvn` video track, clip
+  metadata (camera, crop, viewing settings, tone curve, embedded 3D LUT)
+  and per-frame metadata (white balance, ISO, exposure, lens).
+- Coded picture: all five bitstream versions and the four block layouts:
+  the classic single-stream layout (URSA Mini Pro 4.6K, Pocket 4K/6K,
+  external recorders), the banded multi-stream layout (PYXIS 6K, Cinema
+  Camera 6K), the large-block layout (URSA Cine 12K/17K, URSA Mini Pro 12K
+  at full resolution) and the four-colour layout (12K sensors at scaled
+  resolutions). Entropy decoding, dequantisation, coefficient noise, the
+  inverse transforms and deblocking are verified bit-exact on 24 test
+  frames covering all four layouts.
+- Reconstruction: the three chroma reconstruction methods (luma-guided,
+  colour ratio, four-colour lattice), colour-difference to RGB and the
+  companding curve, giving linear sensor RGB. Agrees with the expected
+  test output to about 1e-7 for the ratio and lattice methods; the
+  luma-guided method uses an exact reciprocal, which leaves about 0.2% of
+  chroma samples one code away from the expected output.
+- Colour: white balance (two-illuminant camera model), camera-to-gamut
+  matrices for the cameras in `src/camera_color.rs`, the Blackmagic Wide
+  Gamut, Rec.709, Rec.2020, P3-D65 and XYZ gamuts, generation-5
+  saturation soft clip, and the Blackmagic Film (generation 5), linear,
+  Rec.709 and BT.1886 transfer functions.
+
+Cameras with built-in sensor parameters: URSA Mini Pro 4.6K, Pocket Cinema
+Camera 4K (and clips written by firmware that reports that name), PYXIS 6K,
+Cinema Camera 6K, PYXIS 12K, URSA Mini Pro 12K, URSA Cine 12K LF, URSA Cine
+17K 65, and Panasonic EVA1 clips recorded by an external recorder. Other
+cameras decode to coded planes; reconstruction needs a
+`CameraParams` from the caller.
+
+## Status and limits
+
+- Tiles decode in parallel on rayon (feature `parallel`, on by default).
+  In release mode on a desktop CPU a 4.6K frame decodes in about 65 ms,
+  reconstructs in 125 ms and colour-processes in 35 ms; a 6K frame takes
+  about 130, 650 and 125 ms.
+- Anamorphic clips are returned at the coded aspect; no desqueeze is
+  applied.
+- Highlight recovery, the generation-4 colour science, the parametric
+  tone curve, the "Video"/"Extended Video" transfer functions and
+  third-party log curves are not implemented.
+- The four-colour sensors' shadow chroma stage uses constants verified
+  in the recording modes tested; other modes may use others.
+- Stream versions 3 and 4 banded clips with fewer than four streams and
+  the post-filter variant selected by header flag bit 1 have not been seen
+  and are untested.
+
+## Testing
+
+`cargo test` runs unit tests and synthetic container tests. The
+bit-exactness and reconstruction tests read fixtures (frame samples with
+their expected decoded planes and processed output) from the directory named by
+`BRAW_FIXTURES`; they are made by tooling outside the repository and the
+tests are skipped without them. `BRAW_SAMPLE` points the container test
+at a real clip.
+
+## License
+
+MIT.
