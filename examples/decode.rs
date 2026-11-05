@@ -1,7 +1,7 @@
 //! Decode one frame of a clip to a 16-bit PPM.
 //!
 //! `decode <clip.braw> [frame] [out.ppm] [--linear|--film|--709] [--planes out.pgm]
-//!  [--stage camera|wb|xyz|gamut|clipped]`
+//!  [--stage camera|wb|xyz|gamut|clipped] [--scale full|half|quarter|eighth]`
 //!
 //! The default output is Blackmagic Film (generation 5) in the Blackmagic
 //! Wide Gamut; `--linear` writes scene-linear values scaled so that 1.0 maps
@@ -10,6 +10,8 @@
 //! `--stage` stops the colour pipeline early and writes that stage
 //! scene-linear: camera RGB, white-balanced camera RGB, CIE XYZ (D65), the
 //! output gamut before or after the saturation soft clip.
+//! `--scale` decodes a reduced picture; its colour output is approximate,
+//! and the classic layout supports only `--planes` at reduced scales.
 
 use std::io::Write;
 
@@ -17,7 +19,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "usage: decode <clip.braw> [frame] [out.ppm] [--linear|--film|--709] [--planes out.pgm] [--stage camera|wb|xyz|gamut|clipped]"
+            "usage: decode <clip.braw> [frame] [out.ppm] [--linear|--film|--709] [--planes out.pgm] [--stage camera|wb|xyz|gamut|clipped] [--scale full|half|quarter|eighth]"
         );
         std::process::exit(2);
     }
@@ -31,6 +33,7 @@ fn main() {
     let mut gamut = braw_rs::color::Gamut::BlackmagicWide;
     let mut planes: Option<String> = None;
     let mut stage: Option<String> = None;
+    let mut scale = braw_rs::Scale::Full;
     let mut i = 4;
     while i < args.len() {
         match args[i].as_str() {
@@ -46,6 +49,19 @@ fn main() {
             }
             "--stage" => {
                 stage = args.get(i + 1).cloned();
+                i += 1;
+            }
+            "--scale" => {
+                scale = match args.get(i + 1).map(String::as_str) {
+                    Some("full") => braw_rs::Scale::Full,
+                    Some("half") => braw_rs::Scale::Half,
+                    Some("quarter") => braw_rs::Scale::Quarter,
+                    Some("eighth") => braw_rs::Scale::Eighth,
+                    other => {
+                        eprintln!("unknown scale {other:?}");
+                        std::process::exit(2);
+                    }
+                };
                 i += 1;
             }
             other => {
@@ -67,12 +83,13 @@ fn main() {
     let sample = clip.read_frame(frame_index).expect("read frame");
     let frame_meta = braw_rs::FrameMetadata::parse(&sample).expect("frame metadata");
     let t = std::time::Instant::now();
-    let frame = braw_rs::decode_frame(&sample).expect("decode");
+    let frame = braw_rs::decode_frame_scaled(&sample, scale).expect("decode");
     eprintln!(
-        "decoded {}x{} ({:?}) in {:?}",
+        "decoded {}x{} ({:?}, {:?} scale) in {:?}",
         frame.width(),
         frame.height(),
         frame.header.mode,
+        frame.scale,
         t.elapsed()
     );
     if let Some(path) = planes {
@@ -89,13 +106,15 @@ fn main() {
     let camera = meta.camera_type().unwrap_or_default().to_string();
     let params = braw_rs::camera::params(&camera, frame.header.mode)
         .unwrap_or_else(|| panic!("no reconstruction parameters known for camera {camera:?}"));
+    let mode = frame.header.mode;
+    let at = |v: f32| frame.scale.apply(mode, v as u32) as usize;
     let (ox, oy) = meta
         .crop_origin()
-        .map(|p| (p[0] as usize, p[1] as usize))
+        .map(|p| (at(p[0]), at(p[1])))
         .unwrap_or((0, 0));
     let (ow, oh) = meta
         .crop_size()
-        .map(|p| (p[0] as usize, p[1] as usize))
+        .map(|p| (at(p[0]), at(p[1])))
         .unwrap_or((frame.width() - 2 * ox, frame.height() - 2 * oy));
     let t = std::time::Instant::now();
     let rgb = braw_rs::reconstruct_rgb(
@@ -108,7 +127,10 @@ fn main() {
             height: oh,
         },
     )
-    .expect("reconstruct");
+    .unwrap_or_else(|e| {
+        eprintln!("cannot reconstruct this frame: {e}");
+        std::process::exit(1);
+    });
     eprintln!(
         "reconstructed {}x{} in {:?}",
         rgb.width,
