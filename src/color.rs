@@ -384,8 +384,13 @@ pub fn film_gen5_inverse(y: f32) -> f32 {
 /// Generation-5 saturation soft clip: the parameters of the knee.
 #[derive(Clone, Copy, Debug)]
 pub struct SoftClip {
-    /// Second matrix (towards the desaturated colours).
+    /// Second matrix (towards the desaturated colours), from white-balanced
+    /// camera RGB: `desaturate * matrix`.
     pub m3: Mat3,
+    /// Desaturation in the output gamut: every entry is `(1 - keep) / 3`,
+    /// plus `keep` on the diagonal. Rows sum to one, so black and neutrals
+    /// are unchanged.
+    pub desaturate: Mat3,
     /// Saturation above which the knee applies.
     pub threshold: f64,
     /// Knee slope.
@@ -396,6 +401,32 @@ pub struct SoftClip {
     pub shadow_scale: f64,
     /// Gain of the blend towards `m3`.
     pub gain: f64,
+}
+
+impl SoftClip {
+    /// Blend a pixel `c1` in the output gamut towards its desaturated
+    /// counterpart `c3`, both on the 16-bit scale with black at `black`.
+    #[inline]
+    fn knee(&self, c1: [f64; 3], c3: [f64; 3], black: f64) -> [f64; 3] {
+        let d = [c1[0] - black, c1[1] - black, c1[2] - black];
+        let sum = (d[0] + d[1] + d[2]).max(1e-4);
+        let mx = d[0].max(d[1]).max(d[2]);
+        let mn = d[0].min(d[1]).min(d[2]);
+        let s = 0.5 * ((sum + mx) - 4.0 * mn) / sum;
+        let sp = if s > self.threshold {
+            self.knee_b + self.knee_a * s
+        } else {
+            s
+        };
+        let r = if s > 0.0 { sp / s - 1.0 } else { 0.0 };
+        let l = (sum * self.shadow_scale).clamp(0.0, 1.0);
+        let w = -(l * r) * self.gain;
+        [
+            c1[0] + (c3[0] - c1[0]) * w,
+            c1[1] + (c3[1] - c1[1]) * w,
+            c1[2] + (c3[2] - c1[2]) * w,
+        ]
+    }
 }
 
 /// An encoded output image: interleaved RGB `f32`.
@@ -410,6 +441,25 @@ pub struct Image {
 }
 
 /// A configured colour pipeline from linear camera RGB to encoded output.
+///
+/// [`Pipeline::apply`] runs every stage in one pass. To look at the image
+/// between stages, run them one at a time instead:
+///
+/// ```no_run
+/// # fn f(rgb: &braw_rs::Rgb, pipeline: &braw_rs::color::Pipeline) {
+/// let wb = pipeline.white_balance(rgb); // white-balanced camera RGB
+/// let xyz = pipeline.to_xyz(&wb); // CIE XYZ, D65 white
+/// let gamut = pipeline.to_gamut(&wb); // output gamut, linear
+/// let clipped = pipeline.soft_clip(&gamut); // saturation soft clip
+/// let out = pipeline.encode(&clipped); // exposure and transfer function
+/// # }
+/// ```
+///
+/// The intermediate images stay on the input's 16-bit scale with black at
+/// [`Pipeline::black`]; [`Pipeline::encode`] (or [`encode`] with
+/// [`Transfer::Linear`]) turns any of them into scene-linear values. The
+/// staged result equals [`Pipeline::apply`] up to `f32` rounding of the
+/// intermediate images.
 #[derive(Clone, Debug)]
 pub struct Pipeline {
     /// White-balance gains, applied about black.
@@ -420,6 +470,9 @@ pub struct Pipeline {
     pub white_clamp: f64,
     /// Camera-to-gamut matrix.
     pub matrix: Mat3,
+    /// Camera-to-XYZ matrix ([`camera_to_xyz`]). Not used by
+    /// [`Pipeline::apply`]; it is the matrix of [`Pipeline::to_xyz`].
+    pub xyz: Mat3,
     /// Saturation soft clip, if enabled.
     pub soft_clip: Option<SoftClip>,
     /// Linear scale from 16-bit values above black to scene linear (18% grey = 0.18),
@@ -487,20 +540,16 @@ impl Pipeline {
             cc.desaturation.map(|(thr, shadow_end, sat1)| {
                 let (thr, sat1) = (thr as f64, sat1 as f64);
                 let keep = sat1;
-                let mut m3 = [[0.0; 3]; 3];
-                for (i, row) in m3.iter_mut().enumerate() {
-                    for (j, v) in row.iter_mut().enumerate() {
-                        *v = (0..3)
-                            .map(|k| {
-                                (if i == k { keep } else { 0.0 } + (1.0 - keep) / 3.0)
-                                    * matrix[k][j]
-                            })
-                            .sum();
+                let mut desaturate = [[0.0; 3]; 3];
+                for (i, row) in desaturate.iter_mut().enumerate() {
+                    for (k, v) in row.iter_mut().enumerate() {
+                        *v = if i == k { keep } else { 0.0 } + (1.0 - keep) / 3.0;
                     }
                 }
                 let knee_a = (sat1 - thr) / (1.0 - thr);
                 SoftClip {
-                    m3,
+                    m3: mat3_mul(&desaturate, &matrix),
+                    desaturate,
                     threshold: thr,
                     knee_a,
                     knee_b: thr - knee_a * thr,
@@ -523,6 +572,7 @@ impl Pipeline {
             black,
             white_clamp: 65535.0,
             matrix,
+            xyz: camera_to_xyz(cc, k),
             soft_clip,
             scale,
             transfer,
@@ -540,27 +590,7 @@ impl Pipeline {
         let c1 = mat3_apply(&self.matrix, c);
         let out = match &self.soft_clip {
             None => c1,
-            Some(sc) => {
-                let c3 = mat3_apply(&sc.m3, c);
-                let d = [c1[0] - b, c1[1] - b, c1[2] - b];
-                let sum = (d[0] + d[1] + d[2]).max(1e-4);
-                let mx = d[0].max(d[1]).max(d[2]);
-                let mn = d[0].min(d[1]).min(d[2]);
-                let s = 0.5 * ((sum + mx) - 4.0 * mn) / sum;
-                let sp = if s > sc.threshold {
-                    sc.knee_b + sc.knee_a * s
-                } else {
-                    s
-                };
-                let r = if s > 0.0 { sp / s - 1.0 } else { 0.0 };
-                let l = (sum * sc.shadow_scale).clamp(0.0, 1.0);
-                let w = -(l * r) * sc.gain;
-                [
-                    c1[0] + (c3[0] - c1[0]) * w,
-                    c1[1] + (c3[1] - c1[1]) * w,
-                    c1[2] + (c3[2] - c1[2]) * w,
-                ]
-            }
+            Some(sc) => sc.knee(c1, mat3_apply(&sc.m3, c), b),
         };
         let mut e = [0f32; 3];
         for i in 0..3 {
@@ -569,29 +599,148 @@ impl Pipeline {
         e
     }
 
-    /// Process a whole image.
+    /// Process a whole image: every stage in one pass.
     pub fn apply(&self, rgb: &Rgb) -> Image {
-        let mut data = vec![0f32; rgb.data.len()];
-        let w = rgb.width;
-        let row = |(y, out): (usize, &mut [f32])| {
-            for x in 0..w {
-                let p = self.pixel(rgb.pixel(x, y));
-                out[3 * x..3 * x + 3].copy_from_slice(&p);
-            }
-        };
-        #[cfg(feature = "parallel")]
-        {
-            use rayon::prelude::*;
-            data.par_chunks_mut(3 * w).enumerate().for_each(row);
-        }
-        #[cfg(not(feature = "parallel"))]
-        data.chunks_mut(3 * w).enumerate().for_each(row);
         Image {
             width: rgb.width,
             height: rgb.height,
-            data,
+            data: map_pixels(rgb, |p| self.pixel(p)),
         }
     }
+
+    /// Stage 1: white balance ([`white_balance`] about [`Pipeline::black`]).
+    pub fn white_balance(&self, rgb: &Rgb) -> Rgb {
+        white_balance_about(rgb, self.black, self.gains, self.white_clamp)
+    }
+
+    /// Stage 2: white-balanced camera RGB to the output gamut
+    /// ([`Pipeline::matrix`]).
+    pub fn to_gamut(&self, wb: &Rgb) -> Rgb {
+        transform_about(wb, self.black, &self.matrix)
+    }
+
+    /// White-balanced camera RGB to CIE XYZ, D65 white ([`Pipeline::xyz`]).
+    /// An alternative to [`Pipeline::to_gamut`]; the later stages do not use it.
+    pub fn to_xyz(&self, wb: &Rgb) -> Rgb {
+        transform_about(wb, self.black, &self.xyz)
+    }
+
+    /// Stage 3: the saturation soft clip of an image in the output gamut, or
+    /// a copy of it when the soft clip is disabled.
+    pub fn soft_clip(&self, gamut: &Rgb) -> Rgb {
+        match &self.soft_clip {
+            Some(sc) => soft_clip_about(gamut, self.black, sc),
+            None => Rgb {
+                black: self.black as f32,
+                ..gamut.clone()
+            },
+        }
+    }
+
+    /// Stage 4: exposure scale and output transfer function.
+    pub fn encode(&self, rgb: &Rgb) -> Image {
+        encode_about(rgb, self.black, self.scale, self.transfer)
+    }
+}
+
+/// Apply `f` to every pixel of `rgb`, a row per task.
+fn map_pixels(rgb: &Rgb, f: impl Fn([f32; 3]) -> [f32; 3] + Sync) -> Vec<f32> {
+    let mut data = vec![0f32; rgb.data.len()];
+    let w = rgb.width;
+    if w == 0 {
+        return data;
+    }
+    let row = |(y, out): (usize, &mut [f32])| {
+        for x in 0..w {
+            let p = f(rgb.pixel(x, y));
+            out[3 * x..3 * x + 3].copy_from_slice(&p);
+        }
+    };
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        data.par_chunks_mut(3 * w).enumerate().for_each(row);
+    }
+    #[cfg(not(feature = "parallel"))]
+    data.chunks_mut(3 * w).enumerate().for_each(row);
+    data
+}
+
+/// A linear image like `rgb` holding `f` of every pixel, with black at `black`.
+fn map_linear(rgb: &Rgb, black: f64, f: impl Fn([f64; 3]) -> [f64; 3] + Sync) -> Rgb {
+    let data = map_pixels(rgb, |p| {
+        let o = f([p[0] as f64, p[1] as f64, p[2] as f64]);
+        [o[0] as f32, o[1] as f32, o[2] as f32]
+    });
+    Rgb {
+        width: rgb.width,
+        height: rgb.height,
+        data,
+        black: black as f32,
+    }
+}
+
+fn white_balance_about(rgb: &Rgb, black: f64, gains: [f64; 3], white_clamp: f64) -> Rgb {
+    map_linear(rgb, black, |c| {
+        let mut o = [0f64; 3];
+        for i in 0..3 {
+            o[i] = ((c[i] - black) * gains[i] + black).min(white_clamp);
+        }
+        o
+    })
+}
+
+fn transform_about(rgb: &Rgb, black: f64, m: &Mat3) -> Rgb {
+    map_linear(rgb, black, |c| {
+        let o = mat3_apply(m, [c[0] - black, c[1] - black, c[2] - black]);
+        [o[0] + black, o[1] + black, o[2] + black]
+    })
+}
+
+fn soft_clip_about(rgb: &Rgb, black: f64, sc: &SoftClip) -> Rgb {
+    map_linear(rgb, black, |c| {
+        sc.knee(c, mat3_apply(&sc.desaturate, c), black)
+    })
+}
+
+fn encode_about(rgb: &Rgb, black: f64, scale: f64, transfer: Transfer) -> Image {
+    Image {
+        width: rgb.width,
+        height: rgb.height,
+        data: map_pixels(rgb, |p| {
+            let mut e = [0f32; 3];
+            for i in 0..3 {
+                e[i] = transfer.encode(((p[i] as f64 - black) * scale) as f32);
+            }
+            e
+        }),
+    }
+}
+
+/// White balance: `(c - black) * gains + black`, clamped above at
+/// `white_clamp` (65535 in [`Pipeline`]), with black at `rgb.black`.
+pub fn white_balance(rgb: &Rgb, gains: [f64; 3], white_clamp: f64) -> Rgb {
+    white_balance_about(rgb, rgb.black as f64, gains, white_clamp)
+}
+
+/// Apply a 3x3 colour matrix about black: `m * (c - black) + black`, with
+/// black at `rgb.black`. With [`camera_to_gamut`] or [`camera_to_xyz`] on a
+/// white-balanced image this gives the output gamut or CIE XYZ.
+pub fn transform(rgb: &Rgb, m: &Mat3) -> Rgb {
+    transform_about(rgb, rgb.black as f64, m)
+}
+
+/// The saturation soft clip of an image in the output gamut the
+/// [`SoftClip`] was made for, with black at `rgb.black`.
+pub fn soft_clip(rgb: &Rgb, sc: &SoftClip) -> Rgb {
+    soft_clip_about(rgb, rgb.black as f64, sc)
+}
+
+/// Encode a linear image: `transfer((c - black) * scale)`, with black at
+/// `rgb.black`. With [`Transfer::Linear`] this gives scene-linear values
+/// (18% grey at 0.18 for [`Pipeline::scale`]).
+pub fn encode(rgb: &Rgb, scale: f64, transfer: Transfer) -> Image {
+    encode_about(rgb, rgb.black as f64, scale, transfer)
 }
 
 #[cfg(test)]
@@ -647,6 +796,122 @@ mod tests {
                 let n = mat3_apply(&g, [1.0, 1.0, 1.0]);
                 assert!(n.iter().all(|v| (v - 1.0).abs() < 1e-12), "{n:?}");
             }
+        }
+    }
+
+    /// A synthetic camera RGB image: a sweep of hues, saturations and
+    /// levels from below black to past the white clamp.
+    fn sweep(black: f32) -> Rgb {
+        let (w, h) = (64, 48);
+        let mut data = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            let level = black - 50.0 + (70000.0 - black) * (y as f32 / (h - 1) as f32).powi(3);
+            for x in 0..w {
+                let hue = x as f32 / w as f32 * std::f32::consts::TAU;
+                let sat = (x % 4) as f32 / 3.0;
+                for k in 0..3 {
+                    let t = 0.5 + 0.5 * (hue + k as f32 * std::f32::consts::TAU / 3.0).cos();
+                    data.push(black + (level - black) * (1.0 - sat + sat * t));
+                }
+            }
+        }
+        Rgb {
+            width: w,
+            height: h,
+            data,
+            black,
+        }
+    }
+
+    #[test]
+    fn staged_pipeline_matches_fused() {
+        for (camera, transfer, gamut) in [
+            (
+                "Blackmagic URSA Mini Pro 4.6K",
+                Transfer::Linear,
+                Gamut::BlackmagicWide,
+            ),
+            (
+                "Blackmagic Pocket Cinema Camera 4K",
+                Transfer::FilmGen5,
+                Gamut::Rec709,
+            ),
+            ("Blackmagic PYXIS 6K", Transfer::Linear, Gamut::Rec2020),
+            (
+                "Blackmagic URSA Cine 12K LF",
+                Transfer::Bt1886,
+                Gamut::P3D65,
+            ),
+        ] {
+            let pipe = Pipeline::for_camera(camera, 5, 4300, 7.0, 800, 0.5, gamut, transfer)
+                .expect("calibration");
+            assert!(pipe.soft_clip.is_some(), "{camera}: no soft clip to test");
+            let rgb = sweep(pipe.black as f32);
+            let fused = pipe.apply(&rgb);
+            let wb = pipe.white_balance(&rgb);
+            let staged = pipe.encode(&pipe.soft_clip(&pipe.to_gamut(&wb)));
+            // the free functions with the pipeline's parameters agree too
+            let sc = pipe.soft_clip.as_ref().unwrap();
+            let free = encode(
+                &soft_clip(
+                    &transform(&white_balance(&rgb, pipe.gains, 65535.0), &pipe.matrix),
+                    sc,
+                ),
+                pipe.scale,
+                pipe.transfer,
+            );
+            let mut worst = 0f32;
+            for ((f, s), r) in fused.data.iter().zip(&staged.data).zip(&free.data) {
+                assert_eq!(s, r, "{camera}");
+                worst = worst.max((f - s).abs() / f.abs().max(1.0));
+            }
+            // f32 rounding of the intermediate images, magnified by the
+            // steep start of the curved transfer functions; well under one
+            // 16-bit output code
+            assert!(worst < 4e-6, "{camera}: worst difference {worst:e}");
+
+            // XYZ: a white-balanced neutral above black lands on D65
+            let xyz = pipe.to_xyz(&wb);
+            let b = pipe.black as f32;
+            let lin = encode(&xyz, pipe.scale, Transfer::Linear);
+            assert_eq!(lin.width, rgb.width);
+            let mut neutral = rgb.clone();
+            for v in neutral.data.chunks_mut(3) {
+                let g = [
+                    1.0 / pipe.gains[0],
+                    1.0 / pipe.gains[1],
+                    1.0 / pipe.gains[2],
+                ];
+                for k in 0..3 {
+                    v[k] = b + 1000.0 * g[k] as f32;
+                }
+            }
+            let n = pipe.to_xyz(&pipe.white_balance(&neutral)).pixel(0, 0);
+            let d = [n[0] - b, n[1] - b, n[2] - b];
+            let sum = d[0] + d[1] + d[2];
+            assert!((d[1] - 1000.0).abs() < 1e-2, "{camera}: {d:?}");
+            assert!((d[0] / sum - 0.312717).abs() < 1e-5, "{camera}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn soft_clip_matrix_factors_through_the_gamut() {
+        let pipe = Pipeline::for_camera(
+            "Blackmagic URSA Mini Pro 4.6K",
+            5,
+            5600,
+            0.0,
+            800,
+            0.0,
+            Gamut::BlackmagicWide,
+            Transfer::Linear,
+        )
+        .unwrap();
+        let sc = pipe.soft_clip.unwrap();
+        let m3 = mat3_mul(&sc.desaturate, &pipe.matrix);
+        assert_eq!(m3, sc.m3);
+        for row in sc.desaturate {
+            assert!((row.iter().sum::<f64>() - 1.0).abs() < 1e-12);
         }
     }
 
