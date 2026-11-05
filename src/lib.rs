@@ -13,6 +13,7 @@ pub mod codebook_data;
 pub mod container;
 pub mod error;
 pub mod header;
+pub mod idct;
 pub mod noise;
 pub mod quant;
 #[allow(clippy::unreadable_literal, clippy::excessive_precision)]
