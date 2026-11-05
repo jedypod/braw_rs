@@ -8,9 +8,11 @@
 
 pub mod container;
 pub mod error;
+pub mod header;
 
 pub use container::{Clip, ClipMetadata, FrameMetadata, MetaValue};
 pub use error::{Error, Result};
+pub use header::{FrameHeader, Mode};
 
 /// QuickTime sample description FourCCs of Blackmagic RAW video tracks.
 pub const FOURCCS: [&[u8; 4]; 2] = [b"brxq", b"brvn"];
