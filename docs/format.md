@@ -250,7 +250,8 @@ state for tile `(col, row)` is `s0 = seed0`,
 discarded at the start of the tile. Outputs are consumed per macroblock as
 little-endian bytes: classic layout 10 outputs (bytes 0-31 first luma
 block, 32-63 second, 64-79 the chroma pair); other layouts 20 outputs
-(64 bytes per luma block, 32 for the two chroma blocks).
+(64 bytes per luma block, 32 for the two chroma blocks). The reduced
+scales of section 8.4 consume fewer outputs in some cases.
 
 ### 7.2 Shaping and amplitude
 
@@ -384,6 +385,119 @@ column `x`, `q[v] = H[v][x] * VS[v]`, rows = `T12(q)`. 12×6: the same with
 `coef[v+6u]`, `T6` and the 6-entry `VS`. The vectors are record 2 of the
 scale tables: `HS` = entries 0-11 of record A (also C), `VS` = 0-11 of
 record B for luma and 0-5 of record D for chroma.
+
+### 8.4 Reduced scales
+
+A picture can also be decoded at a half, quarter or eighth of its size
+directly from the coefficients. Every block still has its DC and AC
+symbols read, but only a low-frequency corner of the coefficients is kept
+and a shorter transform turns it into a smaller block of samples. The
+reduced scales are not deblocked, except the half scale of the large
+layout. Output sizes per macroblock (luma; each chroma plane):
+
+| layout | half | quarter | eighth |
+|---|---|---|---|
+| classic (16×8) | 8×4; 8×4 | 4×2; 4×2 | 2×1; 2×1 |
+| banded, four-colour (16×8) | 8×4; 4×2 | 4×2; 2×1 | as quarter |
+| large (24×12) | 16×8; 8×4 | 8×4; 4×2 | 4×2; 2×1 |
+
+In the classic layout the chroma planes are therefore as large as the
+luma plane at every reduced scale. The banded and four-colour layouts
+have no eighth scale. A request for it decodes the quarter scale.
+
+**Classic layout.** Luma blocks are decoded as at full scale.
+
+- *Half.* With `D = coef[b] * 0.35355338` for `a = 0`, the 8×8 block
+  becomes 4×4 by two passes of the folded 8-to-4 kernel
+
+  ```
+  e  = c2*0.32664075 + c6*(-0.13529903)
+  o0 = c1*0.45306373 + c3*0.15909483 + c5*(-0.10630376) + c7*(-0.09011998)
+  o1 = c1*0.18766513 + c3*(-0.38408887) + c5*0.25664 + c7*(-0.037328918)
+  y  = [(c0+e)+o0, (c0-e)+o1, (c0-e)-o1, (c0+e)-o0]
+  ```
+
+  The first pass runs along `a` for each `b` with `c0 = D` and sums the
+  odd terms as `((c1 + c3) + c5) + c7`. The second runs along `b` for
+  each output column with `c0 = g0*0.35355338 + 2048.5` and sums them as
+  `(c1 + c3) + (c5 + c7)`. The chroma pair is decoded and transformed
+  exactly as at full scale.
+- *Quarter.* With `K = 0.35355338` and odd constants
+  `H1 = 0.32036445`, `H3 = 0.112497024`, `H5 = 0.07516811`,
+  `H7 = 0.06372445`, pass 1 gives for each `b`
+  `d = coef[b]*K`, `o = ((c1*H1 - c3*H3) + c5*H5) - c7*H7` and the two
+  values `d + o`, `d - o`. Pass 2, per column with values `g`:
+  `l0 = g0*K + g4*0`, `l1 = g1*H1 + g5*H5`, `l3 = g3*(-H3) + g7*(-H7)`.
+  The top row is `((l0 + l1) + l3) + 2048.5`. The bottom row is the same
+  with the signs of all four products in `l1` and `l3` flipped.
+- *Half and quarter luma output.* The value is truncated, saturated to
+  16 bits and limited to 4095. Negative values are kept.
+- *Eighth.* One sample per luma block, `dc*0.125 + 2048.5` limited to
+  0..4095 and truncated, where `dc` is the dequantised DC.
+- *Chroma at quarter and eighth.* The two chroma blocks are decoded as
+  separate 8×4 blocks (`SCAN_CHROMA_V1_SINGLE`, steps of section 5 in the
+  order `4a+b`). At the eighth scale only the positions listed in
+  `SCAN_CHROMA_V1_EIGHTH` are kept.
+  - Quarter: pass 1 is the 8-to-4 kernel over `a` with `c0 = coef[b]*K`.
+    Then per column `v0 = g0*0.5`, `v1 = g1*0.46193975`,
+    `t = g3*0.19134171`, and the rows are `(v0 + v1) - t` and
+    `t + (v0 - v1)`.
+  - Eighth: `f = (c4*0.16018221 + c20*0.037584055) + (c12*(-0.16018222) - c28*0.031862225)`
+    and `d = c0*0.17677669`. The two samples are `d + f` and `d - f`,
+    rounded by adding `±0.49999997`, truncated and clamped to -2048..2047.
+- *Noise.* Half and quarter consume 10 outputs per macroblock. The eighth
+  scale consumes 6 and places no luma noise; its chroma noise comes from
+  bytes 32-47. Chroma blocks of the quarter and eighth scales use
+  `NOISE_CHROMA0_V1_REDUCED` and `NOISE_CHROMA1_V1_REDUCED`.
+
+**Banded, four-colour and large layouts.** Each luma block keeps an
+`n`×`n` corner and each chroma block an `na`×`nb` corner, stored compactly
+as `coef[N*a + b]` with `N = n` or `nb`:
+
+| | half | quarter | eighth |
+|---|---|---|---|
+| banded, four-colour | 4×4; 4×2 | 2×2; 2×1 | — |
+| large | 8×8; 8×4 | 4×4; 4×2 | 2×2; 2×1 |
+
+Symbols are read as in section 6.3 with the scans `SCAN_LUMA_V3` /
+`SCAN_CHROMA_V3` (8×8, 8×4), `SCAN_LUMA_R4` / `SCAN_CHROMA_R4X2` (4×4,
+4×2) or `SCAN_LUMA_R2` / `SCAN_CHROMA_R2X1` (2×2, 2×1). The stream
+partitions are those of the layout. A block ends at end of block or when
+a coefficient lands beyond the last kept position. In the four-colour and
+large layouts a coefficient at the last kept position also ends it. Steps
+are those of section 5 taken at the kept indices, `step[W*a + b]`.
+
+The transform has two passes, along `a` with scale `SA` and along `b`
+with `SB` applied to the first-pass results, like the full transform of
+the banded layout. Each pass uses the kernel matching its length:
+
+```
+1: y0 = x0
+2: y = [x0 + x1, x0 - x1]
+4: s = x0 + x2   d = x0 - x2   t = (x1 - x3)*0.707106769   u = (x1 + x3) + t
+   y = [s + u, d + t, d - t, s - u]
+8: the butterfly of section 8.2
+```
+
+Luma uses records A and B and chroma records C and D, from record 1
+(banded), 2 (large) or 3 (four-colour), starting at entry `12*k`. Here
+`k` is 1, 2 or 3 for half, quarter and eighth, plus one for the
+four-colour layout. Outputs are rounded and clamped as at full scale.
+
+Noise per block size:
+
+- *8×8 and 8×4 blocks* use the full-scale banded placement
+  (`NOISE_LUMA_V3`, `NOISE_CHROMA*_V3`).
+- *4×4 and 4×2 blocks* use `NOISE_LUMA_R4` and `NOISE_CHROMA*_R4`. Both
+  sizes still consume 20 outputs per macroblock.
+- *2×2 and 2×1 blocks* consume 12 outputs per macroblock. Both luma
+  blocks take noise from bytes 0-31 (`NOISE_LUMA0_R2`, `NOISE_LUMA1_R2`)
+  and the chroma blocks from bytes 64-79 (`NOISE_CHROMA*_R2`).
+
+Side codes are read as at full scale. The half scale of the large layout
+is deblocked as in section 9, treating its output as 16×8 macroblocks:
+4-sample horizontal segments, vertical edges at `x = 8` and `x = 16`,
+rows 0-3 and 4-7.
 
 ## 9. Deblocking
 

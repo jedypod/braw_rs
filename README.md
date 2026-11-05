@@ -18,6 +18,18 @@ let params = braw_rs::camera::params(camera, frame.header.mode).unwrap();
 let rgb = braw_rs::reconstruct_rgb(&frame, &params, crop)?;   // linear camera RGB, f32
 ```
 
+Frames can also be decoded at a reduced size straight from the
+coefficients, without decoding the full picture first:
+
+```rust
+let half = braw_rs::decode_frame_scaled(&sample, braw_rs::Scale::Half)?;
+```
+
+`Scale::Half`, `Quarter` and `Eighth` shrink the picture by 2, 4 and 8, or
+by 3/2, 3 and 6 in the large-block layout. The banded and four-colour
+layouts stop at the quarter scale, so `Eighth` returns the quarter-scale
+planes there. `Scale::apply` converts crop rectangles to the decoded size.
+
 `color::Pipeline::apply` takes that RGB to display in one pass. To work
 with the image between steps, run the stages one at a time; each returns
 a full image:
@@ -43,7 +55,8 @@ rounding of the intermediate images.
 
 `examples/decode.rs` turns a frame into a 16-bit PPM in Blackmagic Film,
 scene-linear or Rec.709, or, with `--stage camera|wb|xyz|gamut|clipped`,
-writes that stage of the colour pipeline scene-linear.
+writes that stage of the colour pipeline scene-linear. `--scale` picks a
+reduced decode size.
 
 ## What is decoded
 
@@ -58,6 +71,8 @@ writes that stage of the colour pipeline scene-linear.
   resolutions). Entropy decoding, dequantisation, coefficient noise, the
   inverse transforms and deblocking are verified bit-exact on 24 test
   frames covering all four layouts.
+- Reduced scales: half, quarter and eighth decodes of every layout are
+  verified bit-exact on 21 test decodes of 7 frames covering all four layouts.
 - Reconstruction: the three chroma reconstruction methods (luma-guided,
   colour ratio, four-colour lattice), colour-difference to RGB and the
   companding curve, giving linear sensor RGB. Agrees with the expected
@@ -85,6 +100,13 @@ cameras decode to coded planes; reconstruction needs a
   about 130, 650 and 125 ms.
 - Anamorphic clips are returned at the coded aspect; no desqueeze is
   applied.
+- Reconstruction at reduced scales is approximate. Banded, four-colour
+  and large-block frames go through the full-scale interpolation at the
+  smaller size. The result is close to the expected reduced-scale RGB
+  but not equal to it. The mean error is around 1e-3 of the linear
+  output, with larger local errors. Classic-layout frames keep full-size chroma at
+  reduced scales and are not reconstructed. `reconstruct_rgb` returns an
+  error for them.
 - Highlight recovery, the generation-4 colour science, the parametric
   tone curve, the "Video"/"Extended Video" transfer functions and
   third-party log curves are not implemented.
