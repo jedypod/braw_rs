@@ -12,7 +12,7 @@ use crate::tile::{FrameContext, Scales, TileOutput, decode_tile};
 /// The luma plane holds 12-bit codes (`0..=4095`); the two chroma planes
 /// are half size in both directions and hold signed differences. What the
 /// planes mean in terms of sensor colours depends on the camera and is
-/// described in `docs/format.md` section 10.
+/// described by [`crate::reconstruct`].
 #[derive(Clone, Debug)]
 pub struct Frame {
     /// The parsed header.
