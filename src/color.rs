@@ -237,15 +237,32 @@ pub fn white_balance_gains(cc: &CameraColor, kelvin: f32, tint: f32) -> [f64; 3]
     ]
 }
 
-/// Matrix from white-balanced camera RGB to the output gamut, normalised so
-/// that a neutral maps to equal values.
-pub fn camera_to_gamut(cc: &CameraColor, kelvin: f32, gamut: Gamut) -> Mat3 {
-    let fm = blend(
+/// The colour calibration of a camera for a colour science generation,
+/// falling back to the generation-5 calibration when the camera has none
+/// for `generation`.
+pub fn calibration(camera_type: &str, generation: u8) -> Option<&'static CameraColor> {
+    camera_color::camera_color(camera_type, generation)
+        .or_else(|| camera_color::camera_color(camera_type, 5))
+}
+
+/// Matrix from white-balanced camera RGB to CIE XYZ (D65 white): the
+/// mired-weighted blend of the two forward matrices. Unlike
+/// [`camera_to_gamut`] it is not normalised, so a white-balanced neutral
+/// maps to the XYZ of the white point rather than to equal values.
+pub fn camera_to_xyz(cc: &CameraColor, kelvin: f32) -> Mat3 {
+    blend(
         &cc.forward_matrix1,
         &cc.forward_matrix2,
         blend_weight(cc, kelvin),
-    );
-    let mut m = mat3_mul(&gamut.from_xyz(), &fm);
+    )
+}
+
+/// Matrix from white-balanced camera RGB to the output gamut, normalised so
+/// that a neutral maps to equal values: `gamut.from_xyz() *`
+/// [`camera_to_xyz`] with the third column of every row replaced by one
+/// minus the other two.
+pub fn camera_to_gamut(cc: &CameraColor, kelvin: f32, gamut: Gamut) -> Mat3 {
+    let mut m = mat3_mul(&gamut.from_xyz(), &camera_to_xyz(cc, kelvin));
     for row in &mut m {
         row[2] = 1.0 - row[0] - row[1];
     }
@@ -427,8 +444,7 @@ impl Pipeline {
         gamut: Gamut,
         transfer: Transfer,
     ) -> Option<Pipeline> {
-        let cc = camera_color::camera_color(camera_type, generation)
-            .or_else(|| camera_color::camera_color(camera_type, 5))?;
+        let cc = calibration(camera_type, generation)?;
         let black = crate::camera::sensor(camera_type)
             .map(|s| s.black as f64)
             .unwrap_or(0.0);
@@ -608,6 +624,30 @@ mod tests {
             (m[0][0] - 0.606530).abs() < 1e-5 && (m[2][2] - 1.204861).abs() < 1e-5,
             "{m:?}"
         );
+    }
+
+    #[test]
+    fn camera_to_xyz_maps_a_neutral_to_d65() {
+        for camera in [
+            "Blackmagic URSA Mini Pro 4.6K",
+            "Blackmagic Pocket Cinema Camera 4K",
+            "Blackmagic PYXIS 6K",
+            "Blackmagic URSA Cine 12K LF",
+        ] {
+            let cc = calibration(camera, 5).expect("calibration");
+            for kelvin in [3200.0, 5600.0, 7500.0] {
+                let w = mat3_apply(&camera_to_xyz(cc, kelvin), [1.0, 1.0, 1.0]);
+                let sum = w[0] + w[1] + w[2];
+                assert!((w[1] - 1.0).abs() < 1e-5, "{camera} {kelvin}: {w:?}");
+                assert!(
+                    (w[0] / sum - 0.312717).abs() < 1e-5 && (w[1] / sum - 0.329031).abs() < 1e-5,
+                    "{camera} {kelvin}: {w:?}"
+                );
+                let g = camera_to_gamut(cc, kelvin, Gamut::Rec709);
+                let n = mat3_apply(&g, [1.0, 1.0, 1.0]);
+                assert!(n.iter().all(|v| (v - 1.0).abs() < 1e-12), "{n:?}");
+            }
+        }
     }
 
     #[test]
