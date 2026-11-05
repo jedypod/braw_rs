@@ -5,8 +5,8 @@
 
 mod common;
 
-use braw_rs::reconstruct::{ChromaMethod, reconstruct};
-use common::{P, compare, crop, params};
+use braw_rs::reconstruct::{ChromaMethod, Desqueeze, reconstruct, reconstruct_desqueezed};
+use common::{P, compare, crop, desqueeze_2x, params};
 use std::path::PathBuf;
 
 #[test]
@@ -26,19 +26,25 @@ fn reconstruction_matches_expected() {
         let frame = braw_rs::decode_frame(&sample).unwrap();
         let cp = params(&p);
         let crop = crop(&p);
-        if (crop.width, crop.height) != (ow, oh) {
+        let rgb = if desqueeze_2x(&p) {
+            reconstruct_desqueezed(&frame, &cp, crop, Desqueeze::TwoToOne).unwrap()
+        } else {
+            reconstruct(&frame, &cp, crop).unwrap()
+        };
+        if (rgb.width, rgb.height) != (ow, oh) {
             eprintln!(
-                "{name}: expected output {ow}x{oh} does not match the parameter block {}x{}; skipped",
-                crop.width, crop.height
+                "{name}: expected output {ow}x{oh}, reconstructed {}x{}",
+                rgb.width, rgb.height
             );
+            failures.push(name.to_string());
             continue;
         }
-        let rgb = reconstruct(&frame, &cp, crop).unwrap();
         let expect = std::fs::read(dir.join(format!("process/{name}.run.processed"))).unwrap();
         let (max_err, n_bad) = compare(&p, &rgb, &expect);
         eprintln!(
-            "{name}: {:?} {ow}x{oh} max abs err {max_err:.3e} samples over 1e-3: {n_bad}",
-            cp.method
+            "{name}: {:?} {ow}x{oh} desqueeze {} max abs err {max_err:.3e} samples over 1e-3: {n_bad}",
+            cp.method,
+            desqueeze_2x(&p)
         );
         // the luma-guided method uses an exact reciprocal, which leaves a few
         // chroma codes one step from the expected output

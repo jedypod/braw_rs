@@ -105,7 +105,7 @@ mod common;
 /// clip, `scaled/<name>_<scale>.processed` the expected RGB.
 #[test]
 fn reduced_reconstruction_matches_expected() {
-    use braw_rs::reconstruct::{Rect, reconstruct};
+    use braw_rs::reconstruct::{Desqueeze, Rect, reconstruct, reconstruct_desqueezed};
     let Some(dir) = fixtures() else {
         eprintln!("BRAW_FIXTURES not set; skipping");
         return;
@@ -122,10 +122,6 @@ fn reduced_reconstruction_matches_expected() {
             continue;
         };
         let p = common::P(pb);
-        if common::desqueeze_2x(&p) {
-            eprintln!("{name}: anamorphic clip; skipped");
-            continue;
-        }
         let cp = common::params(&p);
         let full = common::crop(&p);
         let sample = std::fs::read(dir.join(format!("{name}.frame"))).unwrap();
@@ -146,7 +142,12 @@ fn reduced_reconstruction_matches_expected() {
                 width: a(full.width),
                 height: a(full.height),
             };
-            let rgb = match reconstruct(&frame, &cp, crop) {
+            let rgb = if common::desqueeze_2x(&p) {
+                reconstruct_desqueezed(&frame, &cp, crop, Desqueeze::TwoToOne)
+            } else {
+                reconstruct(&frame, &cp, crop)
+            };
+            let rgb = match rgb {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("{name} {tag}: {e}");

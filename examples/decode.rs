@@ -10,8 +10,9 @@
 //! `--stage` stops the colour pipeline early and writes that stage
 //! scene-linear: camera RGB, white-balanced camera RGB, CIE XYZ (D65), the
 //! output gamut before or after the saturation soft clip.
-//! `--scale` decodes a reduced picture; its colour output is approximate,
-//! and the classic layout supports only `--planes` at reduced scales.
+//! `--scale` decodes a reduced picture. Clips recorded through a 2x
+//! anamorphic lens are desqueezed vertically (`--no-desqueeze` keeps the
+//! coded aspect).
 
 use std::io::Write;
 
@@ -34,6 +35,7 @@ fn main() {
     let mut planes: Option<String> = None;
     let mut stage: Option<String> = None;
     let mut scale = braw_rs::Scale::Full;
+    let mut desqueeze = true;
     let mut i = 4;
     while i < args.len() {
         match args[i].as_str() {
@@ -51,6 +53,7 @@ fn main() {
                 stage = args.get(i + 1).cloned();
                 i += 1;
             }
+            "--no-desqueeze" => desqueeze = false,
             "--scale" => {
                 scale = match args.get(i + 1).map(String::as_str) {
                     Some("full") => braw_rs::Scale::Full,
@@ -117,16 +120,22 @@ fn main() {
         .map(|p| (at(p[0]), at(p[1])))
         .unwrap_or((frame.width() - 2 * ox, frame.height() - 2 * oy));
     let t = std::time::Instant::now();
-    let rgb = braw_rs::reconstruct_rgb(
-        &frame,
-        &params,
-        braw_rs::reconstruct::Rect {
-            x: ox,
-            y: oy,
-            width: ow,
-            height: oh,
-        },
-    )
+    let rect = braw_rs::reconstruct::Rect {
+        x: ox,
+        y: oy,
+        width: ow,
+        height: oh,
+    };
+    let squeeze = meta
+        .anamorphic()
+        .and_then(braw_rs::Desqueeze::from_metadata);
+    if let (Some(name), None) = (meta.anamorphic(), squeeze) {
+        eprintln!("anamorphic squeeze {name:?} is not supported; keeping the coded aspect");
+    }
+    let rgb = match squeeze.filter(|_| desqueeze) {
+        Some(d) => braw_rs::reconstruct_desqueezed(&frame, &params, rect, d),
+        None => braw_rs::reconstruct_rgb(&frame, &params, rect),
+    }
     .unwrap_or_else(|e| {
         eprintln!("cannot reconstruct this frame: {e}");
         std::process::exit(1);

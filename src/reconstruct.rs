@@ -306,7 +306,17 @@ fn upsample_guided(
 /// Colour-ratio interpolation: `yw` is the full-resolution luma weight,
 /// `cs` the chroma values at native sites (zero elsewhere), `ys` the luma
 /// weights at native sites (zero elsewhere). Missing neighbours count as zero.
-fn upsample_ratio(yw: &PlaneF, cs: &PlaneF, ys: &PlaneF, site: (usize, usize), out: &mut PlaneF) {
+/// `cols_first` sums the luma weights of a diagonal position in the order
+/// top-left, bottom-left, top-right, bottom-right instead of top-left,
+/// top-right, bottom-left, bottom-right.
+fn upsample_ratio(
+    yw: &PlaneF,
+    cs: &PlaneF,
+    ys: &PlaneF,
+    site: (usize, usize),
+    cols_first: bool,
+    out: &mut PlaneF,
+) {
     let (w, h) = (yw.w, yw.h);
     let get = |p: &PlaneF, x: isize, r: isize| -> f32 {
         if x < 0 || r < 0 || x >= w as isize || r >= h as isize {
@@ -335,10 +345,17 @@ fn upsample_ratio(yw: &PlaneF, cs: &PlaneF, ys: &PlaneF, site: (usize, usize), o
                         + get(cs, x + 1, r - 1)
                         + get(cs, x - 1, r + 1)
                         + get(cs, x + 1, r + 1);
-                    let d = get(ys, x - 1, r - 1)
-                        + get(ys, x + 1, r - 1)
-                        + get(ys, x - 1, r + 1)
-                        + get(ys, x + 1, r + 1);
+                    let d = if cols_first {
+                        get(ys, x - 1, r - 1)
+                            + get(ys, x - 1, r + 1)
+                            + get(ys, x + 1, r - 1)
+                            + get(ys, x + 1, r + 1)
+                    } else {
+                        get(ys, x - 1, r - 1)
+                            + get(ys, x + 1, r - 1)
+                            + get(ys, x - 1, r + 1)
+                            + get(ys, x + 1, r + 1)
+                    };
                     yw.at(x as usize, r as usize) * n / d
                 }
             };
@@ -535,7 +552,9 @@ fn planes(frame: &Frame, p: &CameraParams) -> Result<Planes> {
             }
             let cs0: Vec<f32> = frame.chroma[0].iter().map(|&v| v as f32).collect();
             let cs1: Vec<f32> = frame.chroma[1].iter().map(|&v| v as f32).collect();
-            ratio_planes(&yw, &cs0, &cs1, hw, hh, s0, s1, &mut c0, &mut c1);
+            ratio_planes(
+                &yw, &cs0, &cs1, hw, hh, s0, s1, &mut c0, &mut c1, [false; 2],
+            );
         }
         (ChromaMethod::RatioLinear, false) => {
             let (l, yw) = linear_luma(frame, p);
@@ -548,7 +567,9 @@ fn planes(frame: &Frame, p: &CameraParams) -> Result<Planes> {
                 .iter()
                 .map(|&v| linearise_chroma(p, v as f32))
                 .collect();
-            ratio_planes(&yw, &cs0, &cs1, hw, hh, s0, s1, &mut c0, &mut c1);
+            ratio_planes(
+                &yw, &cs0, &cs1, hw, hh, s0, s1, &mut c0, &mut c1, [false; 2],
+            );
         }
         // Colour-ratio cameras at a reduced scale, and four-colour cameras at
         // any scale: lattice interpolation, in code values for the ratio
@@ -676,6 +697,339 @@ pub fn reconstruct(frame: &Frame, p: &CameraParams, crop: Rect) -> Result<Rgb> {
     ))
 }
 
+// ---------------------------------------------------------------- anamorphic desqueeze
+
+/// Vertical desqueeze of clips recorded through an anamorphic lens
+/// (`docs/format.md` section 10.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Desqueeze {
+    /// Two rows to one, for a 2x anamorphic lens.
+    TwoToOne,
+}
+
+impl Desqueeze {
+    /// The desqueeze for a clip's `anamorphic` metadata value (e.g. `"2x"`),
+    /// if it is one this crate implements.
+    pub fn from_metadata(value: &str) -> Option<Desqueeze> {
+        match value.trim() {
+            "2x" | "2.0x" => Some(Desqueeze::TwoToOne),
+            _ => None,
+        }
+    }
+}
+
+/// Tap magnitudes of the 2:1 vertical filter: rows `2r-3 .. 2r+4` take
+/// `-K0, -K1, K2, K3, K3, K2, -K1, -K0`.
+#[allow(clippy::approx_constant)]
+const DESQUEEZE_K: [f32; 4] = [0.00886, 0.04194, 0.1165, 0.4343];
+
+/// Filter output row `r` of a plane from rows `y0 + 2r - 3 .. y0 + 2r + 4`,
+/// each clamped to `[y0, y1]`, in single precision in the order written,
+/// rounded half to even and clamped to `[lo, hi]`. `at(row, x)` reads the plane.
+#[allow(clippy::too_many_arguments)]
+fn desqueeze_row(
+    at: impl Fn(usize, usize) -> f32,
+    x: usize,
+    r: usize,
+    y0: usize,
+    y1: usize,
+    lo: f32,
+    hi: f32,
+) -> f32 {
+    let k = DESQUEEZE_K;
+    let c = (y0 + 2 * r) as isize;
+    let v = |d: isize| at((c + d).clamp(y0 as isize, y1 as isize) as usize, x);
+    let mut s = v(-3) * -k[0] - v(-2) * k[1];
+    s += v(-1) * k[2];
+    s += v(0) * k[3];
+    s += v(1) * k[3];
+    s += v(2) * k[2];
+    s -= v(3) * k[1];
+    s -= v(4) * k[0];
+    s.round_ties_even().clamp(lo, hi)
+}
+
+/// Bilinear weights of the code-domain lattice used before a desqueeze, for
+/// one plane with centre `(cy, cx)`: four pixel parities `(1,1), (1,0),
+/// (0,1), (0,0)`, each with the weights of the bottom-left, bottom-right,
+/// top-right and top-left neighbour, then the four luma weights of a site
+/// (bottom row first). Products in double precision, stored as `f32`.
+fn lattice_weights(centre: (f64, f64)) -> ([[f32; 4]; 4], [f32; 4]) {
+    let (cy, cx) = centre;
+    let mut g = [[0f32; 4]; 4];
+    for (k, (pr, pc)) in [(1, 1), (1, 0), (0, 1), (0, 0)].into_iter().enumerate() {
+        let t = (pr as f64 - cy) / 2.0;
+        let a1 = t - t.floor();
+        let a0 = 1.0 - a1;
+        let t = (pc as f64 - cx) / 2.0;
+        let b1 = t - t.floor();
+        let b0 = 1.0 - b1;
+        g[k] = [
+            (a1 * b0) as f32,
+            (a1 * b1) as f32,
+            (a0 * b1) as f32,
+            (a0 * b0) as f32,
+        ];
+    }
+    let s = [
+        (cy * (1.0 - cx)) as f32,
+        (cy * cx) as f32,
+        ((1.0 - cy) * cx) as f32,
+        ((1.0 - cy) * (1.0 - cx)) as f32,
+    ];
+    (g, s)
+}
+
+/// Neighbour roles of the code-domain lattice.
+#[derive(Clone, Copy)]
+enum Nb {
+    Bl,
+    Br,
+    Tr,
+    Tl,
+}
+
+/// Summation order of the denominator and numerator of each pixel parity,
+/// per plane (`docs/format.md` section 10.6): the four products are added
+/// left to right.
+const LATTICE_ORDER: [[([Nb; 4], [Nb; 4]); 4]; 2] = {
+    use Nb::*;
+    [
+        [
+            ([Bl, Br, Tr, Tl], [Bl, Br, Tr, Tl]),
+            ([Tl, Bl, Br, Tr], [Bl, Br, Tr, Tl]),
+            ([Tl, Bl, Br, Tr], [Br, Bl, Tr, Tl]),
+            ([Tr, Bl, Br, Tl], [Bl, Br, Tr, Tl]),
+        ],
+        [
+            ([Bl, Br, Tr, Tl], [Tl, Bl, Br, Tr]),
+            ([Tl, Bl, Br, Tr], [Tr, Br, Bl, Tl]),
+            ([Tl, Tr, Br, Bl], [Br, Bl, Tr, Tl]),
+            ([Br, Bl, Tr, Tl], [Bl, Br, Tr, Tl]),
+        ],
+    ]
+};
+
+/// Code-domain lattice interpolation of plane `plane` to full size, in single
+/// precision in the order the format prescribes, rounded half to even to
+/// 16-bit codes.
+fn lattice_codes(
+    frame: &Frame,
+    p: &CameraParams,
+    plane: usize,
+    centre: (f64, f64),
+    linear: bool,
+) -> Vec<i16> {
+    let (w, h) = (frame.width(), frame.height());
+    let (hw, hh) = (w / 2, h / 2);
+    let (g, s) = lattice_weights(centre);
+    let yv = |r: usize, x: usize| {
+        let y = frame.luma[r * w + x] as f32;
+        if linear { p.decompand.eval(y) } else { y }
+    };
+    let yp = |r: usize, x: usize| (yv(r, x) - p.chroma_offset).max(p.chroma_floor);
+    let mut ys = vec![0f32; hw * hh];
+    for i in 0..hh {
+        for j in 0..hw {
+            ys[i * hw + j] = ((yp(2 * i + 1, 2 * j) * s[0] + s[1] * yp(2 * i + 1, 2 * j + 1))
+                + yp(2 * i, 2 * j + 1) * s[2])
+                + yp(2 * i, 2 * j) * s[3];
+        }
+    }
+    let cs = &frame.chroma[plane];
+    let mut out = vec![0i16; w * h];
+    let clampi = |k: isize, n: usize| k.clamp(0, n as isize - 1) as usize;
+    for (k, (pr, pc)) in [(1usize, 1usize), (1, 0), (0, 1), (0, 0)]
+        .into_iter()
+        .enumerate()
+    {
+        // the linear-light variant adds bottom-left, bottom-right, top-right,
+        // top-left for every parity and plane
+        let (dord, nord) = if linear {
+            (
+                [Nb::Bl, Nb::Br, Nb::Tr, Nb::Tl],
+                [Nb::Bl, Nb::Br, Nb::Tr, Nb::Tl],
+            )
+        } else {
+            LATTICE_ORDER[plane][k]
+        };
+        let wv = g[k];
+        for i in 0..hh {
+            let top = clampi(i as isize - 1 + pr as isize, hh);
+            let bot = clampi(i as isize + pr as isize, hh);
+            for j in 0..hw {
+                let left = clampi(j as isize - 1 + pc as isize, hw);
+                let right = clampi(j as isize + pc as isize, hw);
+                let site = |nb: Nb| match nb {
+                    Nb::Bl => (0, bot * hw + left),
+                    Nb::Br => (1, bot * hw + right),
+                    Nb::Tr => (2, top * hw + right),
+                    Nb::Tl => (3, top * hw + left),
+                };
+                let sum = |order: [Nb; 4], val: &dyn Fn(usize) -> f32| {
+                    let (wi, idx) = site(order[0]);
+                    let mut acc = wv[wi] * val(idx);
+                    for &nb in &order[1..] {
+                        let (wi, idx) = site(nb);
+                        acc += wv[wi] * val(idx);
+                    }
+                    acc
+                };
+                let cv = |idx: usize| {
+                    let c = cs[idx] as f32;
+                    if linear {
+                        linearise_chroma_desqueeze(p, c)
+                    } else {
+                        c
+                    }
+                };
+                let q = sum(nord, &cv) / sum(dord, &|idx| ys[idx]);
+                let (r, x) = (2 * i + pr, 2 * j + pc);
+                out[r * w + x] = (yp(r, x) * q).round_ties_even().clamp(-32768.0, 32767.0) as i16;
+            }
+        }
+    }
+    out
+}
+
+/// Linearise a colour difference the way the desqueeze path does:
+/// `v = threshold + |4c|`, `sign(c) * 0.5 * ((q2*(v*v) + (q0 + q1*v)) - zero)`
+/// in single precision in that order (`docs/format.md` section 10.6).
+fn linearise_chroma_desqueeze(p: &CameraParams, c: f32) -> f32 {
+    let d = &p.decompand;
+    let a = 4.0 * c;
+    let v = d.threshold + a.max(0.0 - a);
+    let curve = d.q2 * (v * v) + (d.q0 + d.q1 * v);
+    let s = if c < 0.0 { -0.5 } else { 0.5 };
+    s * (curve - p.chroma_zero)
+}
+
+/// Full-size linear planes of the linear colour-ratio method for the
+/// desqueeze path: linear luma and colour differences in the summation order
+/// the path prescribes.
+fn ratio_linear_desqueeze(frame: &Frame, p: &CameraParams) -> (PlaneF, PlaneF, PlaneF) {
+    let (w, h) = (frame.width(), frame.height());
+    let (yk, yw) = linear_luma(frame, p);
+    let (s0, s1) = phase_sites(p.phase);
+    let cs0: Vec<f32> = frame.chroma[0]
+        .iter()
+        .map(|&v| linearise_chroma_desqueeze(p, v as f32))
+        .collect();
+    let cs1: Vec<f32> = frame.chroma[1]
+        .iter()
+        .map(|&v| linearise_chroma_desqueeze(p, v as f32))
+        .collect();
+    let mut c0 = PlaneF::new(w, h);
+    let mut c1 = PlaneF::new(w, h);
+    ratio_planes(
+        &yw,
+        &cs0,
+        &cs1,
+        w / 2,
+        h / 2,
+        s0,
+        s1,
+        &mut c0,
+        &mut c1,
+        [true, false],
+    );
+    (yk, c0, c1)
+}
+
+/// Reconstruct linear camera RGB for `crop` and desqueeze it vertically
+/// (`docs/format.md` section 10.6). The output has `crop.height / 2` rows.
+///
+/// Defined for the colour-ratio cameras, in code values and in linear light,
+/// at every scale; the luma-guided and four-colour methods return
+/// [`Error::InvalidArgument`].
+pub fn reconstruct_desqueezed(
+    frame: &Frame,
+    p: &CameraParams,
+    crop: Rect,
+    d: Desqueeze,
+) -> Result<Rgb> {
+    let Desqueeze::TwoToOne = d;
+    check_crop(frame, crop)?;
+    if !matches!(p.method, ChromaMethod::Ratio | ChromaMethod::RatioLinear) {
+        return Err(Error::InvalidArgument(
+            "desqueeze is defined for the colour-ratio methods only",
+        ));
+    }
+    let (w, h) = (frame.width(), frame.height());
+    let linear = p.linear_input();
+    // Full-size planes as 16-bit integers: luma codes (or linear luma),
+    // colour differences rounded half to even.
+    let q16 = |pf: &PlaneF, lo: f32, hi: f32| -> Vec<f32> {
+        pf.d.iter()
+            .map(|&v| v.round_ties_even().clamp(lo, hi))
+            .collect()
+    };
+    let (ly, c0, c1): (Vec<f32>, Vec<f32>, Vec<f32>) =
+        if frame.scale == crate::scale::Scale::Full && linear {
+            let (yk, c0, c1) = ratio_linear_desqueeze(frame, p);
+            (
+                q16(&yk, 0.0, 65535.0),
+                q16(&c0, -32768.0, 32767.0),
+                q16(&c1, -32768.0, 32767.0),
+            )
+        } else if frame.scale == crate::scale::Scale::Full {
+            let pl = planes(frame, p)?;
+            (
+                q16(&pl.yk, 0.0, 65535.0),
+                q16(&pl.c0, -32768.0, 32767.0),
+                q16(&pl.c1, -32768.0, 32767.0),
+            )
+        } else {
+            if (frame.chroma_width, frame.chroma_height) != (w / 2, h / 2) {
+                return Err(Error::InvalidArgument("unexpected chroma plane size"));
+            }
+            let [k0, k1] = lattice_centres(frame, p);
+            let f = |v: Vec<i16>| v.into_iter().map(f32::from).collect::<Vec<f32>>();
+            let ly: Vec<f32> = if linear {
+                frame
+                    .luma
+                    .iter()
+                    .map(|&v| {
+                        p.decompand
+                            .eval(v as f32)
+                            .round_ties_even()
+                            .clamp(0.0, 65535.0)
+                    })
+                    .collect()
+            } else {
+                frame.luma.iter().map(|&v| v as f32).collect()
+            };
+            (
+                ly,
+                f(lattice_codes(frame, p, 0, k0, linear)),
+                f(lattice_codes(frame, p, 1, k1, linear)),
+            )
+        };
+    let (y0, y1) = (crop.y, crop.y + crop.height - 1);
+    let rows = crop.height / 2;
+    let filt = |plane: &dyn Fn(usize, usize) -> f32, lo: f32, hi: f32| -> PlaneF {
+        let mut out = PlaneF::new(crop.width, rows);
+        for r in 0..rows {
+            for x in 0..crop.width {
+                out.d[r * crop.width + x] = desqueeze_row(plane, crop.x + x, r, y0, y1, lo, hi);
+            }
+        }
+        out
+    };
+    let fy = filt(&|r, x| ly[r * w + x], 0.0, 65535.0);
+    let l0 = filt(&|r, x| c0[r * w + x], -32768.0, 32767.0);
+    let l1 = filt(&|r, x| c1[r * w + x], -32768.0, 32767.0);
+    Ok(convert(
+        p,
+        linear,
+        crop.width,
+        rows,
+        |x, r| fy.at(x, r),
+        |x, r| l0.at(x, r),
+        |x, r| l1.at(x, r),
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ratio_planes(
     yw: &PlaneF,
@@ -687,14 +1041,15 @@ fn ratio_planes(
     s1: (usize, usize),
     c0: &mut PlaneF,
     c1: &mut PlaneF,
+    cols_first: [bool; 2],
 ) {
     let (w, h) = (yw.w, yw.h);
     let sc0 = scatter(cs0, hw, hh, w, h, s0);
     let sc1 = scatter(cs1, hw, hh, w, h, s1);
     let ys0 = scatter_from(yw, s0);
     let ys1 = scatter_from(yw, s1);
-    upsample_ratio(yw, &sc0, &ys0, s0, c0);
-    upsample_ratio(yw, &sc1, &ys1, s1, c1);
+    upsample_ratio(yw, &sc0, &ys0, s0, cols_first[0], c0);
+    upsample_ratio(yw, &sc1, &ys1, s1, cols_first[1], c1);
 }
 
 fn scatter_from(yw: &PlaneF, site: (usize, usize)) -> PlaneF {

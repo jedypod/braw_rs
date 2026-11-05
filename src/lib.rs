@@ -11,7 +11,8 @@
 //!
 //! Frames can be decoded at a half, quarter or eighth of their size
 //! straight from the coefficients ([`decode_frame_scaled`], [`Scale`]) and
-//! reconstructed at that size.
+//! reconstructed at that size; anamorphic recordings are desqueezed by
+//! [`reconstruct_desqueezed`].
 //!
 //! The format is described in `docs/format.md`.
 //!
@@ -49,7 +50,9 @@ pub use decoder::{
 };
 pub use error::{Error, Result};
 pub use header::{FrameHeader, Mode};
-pub use reconstruct::{CameraParams, Rgb, reconstruct as reconstruct_rgb};
+pub use reconstruct::{
+    CameraParams, Desqueeze, Rgb, reconstruct as reconstruct_rgb, reconstruct_desqueezed,
+};
 pub use scale::Scale;
 
 /// QuickTime sample description FourCCs of Blackmagic RAW video tracks.

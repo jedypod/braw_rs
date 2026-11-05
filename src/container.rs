@@ -338,6 +338,15 @@ impl ClipMetadata {
         self.point("crop_size")
     }
 
+    /// Anamorphic squeeze the clip was recorded with (`anamorphic`, e.g. `"2x"`),
+    /// when `anamorphic_enable` is set. See [`crate::reconstruct::Desqueeze`].
+    pub fn anamorphic(&self) -> Option<&str> {
+        match self.u32("anamorphic_enable") {
+            Some(0) => None,
+            _ => self.str("anamorphic").filter(|s| !s.is_empty()),
+        }
+    }
+
     /// Display gamma name (`viewing_gamma`).
     pub fn viewing_gamma(&self) -> Option<&str> {
         self.str("viewing_gamma")
