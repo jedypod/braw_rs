@@ -18,6 +18,30 @@ pub const SCAN_CHROMA_V1: [u8; 64] = [
     30, 7, 15, 23, 31, 38, 46, 53, 61, 54, 62, 39, 47, 55, 63,
 ];
 
+/// Chroma scan of versions 1-2 for one 8x4 plane on its own (index column*4+row), used by the reduced scales.
+pub const SCAN_CHROMA_V1_SINGLE: [u8; 32] = [
+    0, 4, 8, 12, 1, 5, 2, 6, 9, 13, 16, 20, 24, 28, 17, 21, 10, 14, 3, 7, 11, 15, 18, 22, 25, 29,
+    26, 30, 19, 23, 27, 31,
+];
+
+/// Chroma scan of versions 1-2 at the eighth scale: only the five positions the 1x2 transform uses are kept (255 = dropped).
+pub const SCAN_CHROMA_V1_EIGHTH: [u8; 32] = [
+    0, 4, 255, 12, 255, 255, 255, 255, 255, 255, 255, 20, 255, 28, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+];
+
+/// Luma scan of a reduced 4x4 block (index row*4+column), versions 3-5.
+pub const SCAN_LUMA_R4: [u8; 16] = [0, 4, 1, 5, 2, 8, 12, 9, 6, 3, 7, 10, 13, 14, 11, 15];
+
+/// Chroma scan of a reduced 4x2 block (index row*2+column), versions 3-5.
+pub const SCAN_CHROMA_R4X2: [u8; 8] = [0, 2, 4, 6, 1, 3, 5, 7];
+
+/// Luma scan of a reduced 2x2 block, versions 3-5.
+pub const SCAN_LUMA_R2: [u8; 4] = [0, 2, 1, 3];
+
+/// Chroma scan of a reduced 2x1 block, versions 3-5.
+pub const SCAN_CHROMA_R2X1: [u8; 2] = [0, 1];
+
 /// Luma scan, stream versions 3-5, block geometry 8x8.
 pub const SCAN_LUMA_V3: [u8; 64] = [
     0, 8, 1, 9, 2, 16, 24, 17, 10, 3, 11, 18, 25, 26, 19, 27, 4, 32, 40, 33, 12, 5, 6, 13, 20, 34,
@@ -1288,6 +1312,150 @@ pub const NOISE_CHROMA_V1: [NoiseSlot; 64] = [
     NoiseSlot { byte: 255, amp: 0 },
     NoiseSlot { byte: 255, amp: 0 },
     NoiseSlot { byte: 255, amp: 0 },
+];
+
+/// Noise placement of versions 1-2 for the first chroma plane on its own (index column*4+row): the paired placement re-indexed, used by the quarter and eighth scales.
+pub const NOISE_CHROMA0_V1_REDUCED: [NoiseSlot; 32] = [
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 1, amp: 1 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 4, amp: 4 },
+    NoiseSlot { byte: 5, amp: 5 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 2, amp: 2 },
+    NoiseSlot { byte: 3, amp: 3 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 6, amp: 6 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+];
+
+/// Noise placement of versions 1-2 for the second chroma plane on its own (quarter and eighth scales).
+pub const NOISE_CHROMA1_V1_REDUCED: [NoiseSlot; 32] = [
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 9, amp: 9 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 12, amp: 12 },
+    NoiseSlot { byte: 13, amp: 13 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 10, amp: 10 },
+    NoiseSlot { byte: 11, amp: 11 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 14, amp: 14 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 255, amp: 0 },
+];
+
+/// Noise placement of a reduced 4x4 luma block (index row*4+column): bytes of the block's 64 random bytes.
+pub const NOISE_LUMA_R4: [NoiseSlot; 16] = [
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 1, amp: 1 },
+    NoiseSlot { byte: 2, amp: 2 },
+    NoiseSlot { byte: 3, amp: 3 },
+    NoiseSlot { byte: 12, amp: 12 },
+    NoiseSlot { byte: 13, amp: 13 },
+    NoiseSlot { byte: 14, amp: 14 },
+    NoiseSlot { byte: 15, amp: 15 },
+    NoiseSlot { byte: 24, amp: 24 },
+    NoiseSlot { byte: 25, amp: 25 },
+    NoiseSlot { byte: 26, amp: 26 },
+    NoiseSlot { byte: 27, amp: 27 },
+    NoiseSlot { byte: 16, amp: 16 },
+    NoiseSlot { byte: 9, amp: 9 },
+    NoiseSlot { byte: 10, amp: 10 },
+    NoiseSlot { byte: 11, amp: 11 },
+];
+
+/// Noise placement of the first reduced 4x2 chroma block: bytes of the macroblock's 32 chroma random bytes.
+pub const NOISE_CHROMA0_R4: [NoiseSlot; 8] = [
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 1, amp: 1 },
+    NoiseSlot { byte: 2, amp: 2 },
+    NoiseSlot { byte: 3, amp: 3 },
+    NoiseSlot { byte: 12, amp: 12 },
+    NoiseSlot { byte: 13, amp: 13 },
+    NoiseSlot { byte: 14, amp: 14 },
+    NoiseSlot { byte: 15, amp: 15 },
+];
+
+/// Noise placement of the second reduced 4x2 chroma block.
+pub const NOISE_CHROMA1_R4: [NoiseSlot; 8] = [
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 17, amp: 1 },
+    NoiseSlot { byte: 18, amp: 2 },
+    NoiseSlot { byte: 19, amp: 3 },
+    NoiseSlot { byte: 28, amp: 12 },
+    NoiseSlot { byte: 29, amp: 13 },
+    NoiseSlot { byte: 30, amp: 14 },
+    NoiseSlot { byte: 31, amp: 15 },
+];
+
+/// Noise placement of the first reduced 2x2 luma block: bytes of the macroblock's first 32 random bytes.
+pub const NOISE_LUMA0_R2: [NoiseSlot; 4] = [
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 1, amp: 1 },
+    NoiseSlot { byte: 2, amp: 2 },
+    NoiseSlot { byte: 3, amp: 3 },
+];
+
+/// Noise placement of the second reduced 2x2 luma block (same random bytes as the first).
+pub const NOISE_LUMA1_R2: [NoiseSlot; 4] = [
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 13, amp: 13 },
+    NoiseSlot { byte: 14, amp: 14 },
+    NoiseSlot { byte: 15, amp: 15 },
+];
+
+/// Noise placement of the first reduced 2x1 chroma block: bytes of the macroblock's 16 chroma random bytes.
+pub const NOISE_CHROMA0_R2: [NoiseSlot; 2] = [
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 1, amp: 1 },
+];
+
+/// Noise placement of the second reduced 2x1 chroma block.
+pub const NOISE_CHROMA1_R2: [NoiseSlot; 2] = [
+    NoiseSlot { byte: 255, amp: 0 },
+    NoiseSlot { byte: 2, amp: 2 },
 ];
 
 /// Noise placement, luma block, versions 3-5 modes 1 and 3 (64 random bytes).
