@@ -1,0 +1,26 @@
+[package]
+name = "braw_rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Pure-Rust Blackmagic RAW decoder: coded frames to sensor planes, linear camera RGB and clip metadata"
+repository = "https://github.com/jedypod/braw_rs"
+keywords = ["multimedia", "video", "braw", "raw", "bayer"]
+categories = ["multimedia::encoding", "multimedia::video"]
+publish = false
+
+[features]
+default = ["parallel"]
+# Decode tiles and process rows on a rayon thread pool.
+parallel = ["dep:rayon"]
+
+[dependencies]
+rayon = { version = "1.10", optional = true }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"
