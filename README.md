@@ -28,7 +28,19 @@ let half = braw_rs::decode_frame_scaled(&sample, braw_rs::Scale::Half)?;
 `Scale::Half`, `Quarter` and `Eighth` shrink the picture by 2, 4 and 8, or
 by 3/2, 3 and 6 in the large-block layout. The banded and four-colour
 layouts stop at the quarter scale, so `Eighth` returns the quarter-scale
-planes there. `Scale::apply` converts crop rectangles to the decoded size.
+planes there. `Scale::apply` converts crop rectangles to the decoded size,
+and `reconstruct_rgb` turns reduced frames into RGB like full-size ones.
+
+Clips shot through a 2x anamorphic lens (`ClipMetadata::anamorphic()`
+returns `"2x"`) are desqueezed by `reconstruct_desqueezed`, which halves
+the number of rows:
+
+```rust
+let rgb = match meta.anamorphic().and_then(braw_rs::Desqueeze::from_metadata) {
+    Some(d) => braw_rs::reconstruct_desqueezed(&frame, &params, crop, d)?,
+    None => braw_rs::reconstruct_rgb(&frame, &params, crop)?,
+};
+```
 
 `color::Pipeline::apply` takes that RGB to display in one pass. To work
 with the image between steps, run the stages one at a time; each returns
@@ -56,7 +68,8 @@ rounding of the intermediate images.
 `examples/decode.rs` turns a frame into a 16-bit PPM in Blackmagic Film,
 scene-linear or Rec.709, or, with `--stage camera|wb|xyz|gamut|clipped`,
 writes that stage of the colour pipeline scene-linear. `--scale` picks a
-reduced decode size.
+reduced decode size; anamorphic clips are desqueezed unless
+`--no-desqueeze` is given.
 
 ## What is decoded
 
@@ -72,7 +85,12 @@ reduced decode size.
   inverse transforms and deblocking are verified bit-exact on 24 test
   frames covering all four layouts.
 - Reduced scales: half, quarter and eighth decodes of every layout are
-  verified bit-exact on 21 test decodes of 7 frames covering all four layouts.
+  verified bit-exact on 24 test decodes of 8 frames covering all four
+  layouts, and their reconstruction agrees with the expected reduced-scale
+  RGB to about 3e-6.
+- Anamorphic desqueeze (2x) for the colour-ratio cameras, at full and
+  reduced scales, in code values and in linear light; agrees with the
+  expected output to about 2e-6.
 - Reconstruction: the three chroma reconstruction methods (luma-guided,
   colour ratio, four-colour lattice), colour-difference to RGB and the
   companding curve, giving linear sensor RGB. Agrees with the expected

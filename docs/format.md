@@ -622,6 +622,92 @@ sensor's black level; the picture is the `crop_size` rectangle at
 `crop_origin` of the coded plane. Known sensors are tabulated in
 `src/camera.rs`.
 
+### 10.5 Reduced scales
+
+A frame decoded at a reduced scale (§8.4) is reconstructed from its
+reduced planes; the crop rectangle scales with the luma plane (by 1/2,
+1/4, 1/8, or 2/3, 1/3, 1/6 in the large layout).
+
+- *Classic layout.* The colour differences have the luma size: every pixel
+  converts `Y`, `C0`, `C1` of its own position (§10.4); nothing is
+  interpolated.
+- *Other layouts.* A reduced difference sample averages a block of native
+  sites and no longer sits on one site of the cell, so the colour-ratio
+  sensors use the lattice rule of §10.3 like the four-colour sensors, in
+  the code domain for the colour-ratio method and in linear light for the
+  linear colour-ratio and lattice methods.
+- *Lattice centres.* A plane whose full-scale samples sit at offset `c`
+  inside the 2×2 cell (the native site, 0 or 1 per axis, for two-colour
+  sensors; `(1/2, 1/6)` for four-colour sensors) sits, at a scale that
+  shrinks the luma plane by `f` (2, 4, 8; 3/2, 3, 6 in the large layout),
+  at `c' = ((f - 1)/2 + c) / f` per axis. The bilinear weights of a pixel
+  of parity `(pr, pc)` follow from `t = (pr - cy)/2`, `a1 = t - floor(t)`,
+  `a0 = 1 - a1` (rows `i - 1 + pr` and `i + pr`) and the same for columns;
+  the luma weight of a site is `(1-cy)(1-cx) y'(2i,2j) + (1-cy)cx
+  y'(2i,2j+1) + cy(1-cx) y'(2i+1,2j) + cy cx y'(2i+1,2j+1)`.
+
+### 10.6 Anamorphic desqueeze
+
+Clips recorded with a 2× anamorphic lens (`anamorphic` metadata `2x`) are
+squeezed vertically 2:1:
+
+1. Full-resolution colour differences are computed as in §10.3 / §10.5 and
+   rounded half to even to 16-bit integers; in linear light the luma is
+   linearised and rounded to an unsigned 16-bit integer as well.
+2. Each plane is filtered vertically: output row `r` of the crop takes
+   source rows `y0 + 2r - 3 .. y0 + 2r + 4`, each clamped to the crop rows
+   `[y0, y0 + height - 1]`, with the taps
+   `-0.00886, -0.04194, 0.1165, 0.4343, 0.4343, 0.1165, -0.04194, -0.00886`,
+   in single precision in exactly this order:
+   `s = x0*-0.00886 - x1*0.04194; s += x2*0.1165; s += x3*0.4343;
+   s += x4*0.4343; s += x5*0.1165; s -= x6*0.04194; s -= x7*0.00886`,
+   then rounded half to even and clamped to the 16-bit range of the plane.
+3. The filtered planes are converted per pixel (§10.4); the output has
+   half the rows of the crop.
+
+Because of the rounding in step 1 the interpolation must be computed in
+single precision in the order below; any other order changes a few
+samples by one code.
+
+- *Colour ratio, full scale (code domain).* As in §10.3; the sums are
+  exact in single precision.
+- *Colour ratio, linear, full scale.* Luma `curve(Y)` with
+  `k1*x + k0` / `q0 + (q2*x + q1)*x`. Differences linearised as
+  `v = threshold + max(4c, 0 - 4c)`,
+  `sign(c) * 0.5 * ((q2*(v*v) + (q0 + q1*v)) - zero)`. Two-site positions
+  `(y'(p) * (c_a + c_b)) / (y'_a + y'_b)`; diagonal positions
+  `(((c_TL + c_TR) + c_BL) + c_BR) * y'(p) / den` with
+  `den = ((y'_TL + y'_BL) + y'_TR) + y'_BR` for `C0` and
+  `((y'_TL + y'_TR) + y'_BL) + y'_BR` for `C1` (verified on phase-3
+  sensors).
+- *Lattice at a reduced scale.* Weights as in §10.5, computed in double
+  precision and stored as single precision. Site luma
+  `((y'(2i+1,2j)*s0 + s1*y'(2i+1,2j+1)) + y'(2i,2j+1)*s2) + y'(2i,2j)*s3`
+  with `s = [cy(1-cx), cy cx, (1-cy)cx, (1-cy)(1-cx)]`. Per pixel
+  `q = num / den`, value `y'(p) * q`, where `num` and `den` add the four
+  weighted neighbours bottom-left (`a1 b0`), bottom-right (`a1 b1`),
+  top-right (`a0 b1`), top-left (`a0 b0`). In linear light (differences
+  linearised as above) the order is bottom-left, bottom-right, top-right,
+  top-left for both sums. In the code domain the order depends on the
+  plane and the pixel parity:
+
+  | plane | parity (pr,pc) | den | num |
+  |---|---|---|---|
+  | C0 | (1,1) | BL BR TR TL | BL BR TR TL |
+  | C0 | (1,0) | TL BL BR TR | BL BR TR TL |
+  | C0 | (0,1) | TL BL BR TR | BR BL TR TL |
+  | C0 | (0,0) | TR BL BR TL | BL BR TR TL |
+  | C1 | (1,1) | BL BR TR TL | TL BL BR TR |
+  | C1 | (1,0) | TL BL BR TR | TR BR BL TL |
+  | C1 | (0,1) | TL TR BR BL | BR BL TR TL |
+  | C1 | (0,0) | BR BL TR TL | BL BR TR TL |
+
+  (each sum adds the terms left to right; neighbours outside the plane
+  are clamped to its edge).
+
+The luma-guided and four-colour lattice methods have not been seen on
+anamorphic recordings and are not defined here.
+
 ## 11. Colour
 
 White balance follows the two-illuminant camera model: the XYZ
