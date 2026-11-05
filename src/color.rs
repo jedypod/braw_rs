@@ -12,7 +12,8 @@ use crate::reconstruct::Rgb;
 /// A 3x3 matrix, row-major: `out[i] = sum_j m[i][j] * in[j]`.
 pub type Mat3 = [[f64; 3]; 3];
 
-fn mul(a: &Mat3, b: &Mat3) -> Mat3 {
+/// The matrix product `a * b`.
+pub fn mat3_mul(a: &Mat3, b: &Mat3) -> Mat3 {
     let mut r = [[0.0; 3]; 3];
     for i in 0..3 {
         for j in 0..3 {
@@ -22,7 +23,9 @@ fn mul(a: &Mat3, b: &Mat3) -> Mat3 {
     r
 }
 
-fn apply3(m: &Mat3, v: [f64; 3]) -> [f64; 3] {
+/// The matrix-vector product `m * v`.
+#[inline]
+pub fn mat3_apply(m: &Mat3, v: [f64; 3]) -> [f64; 3] {
     [
         m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
         m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
@@ -30,7 +33,8 @@ fn apply3(m: &Mat3, v: [f64; 3]) -> [f64; 3] {
     ]
 }
 
-fn invert(m: &Mat3) -> Mat3 {
+/// The inverse of a non-singular matrix.
+pub fn mat3_invert(m: &Mat3) -> Mat3 {
     let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
         - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
         + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
@@ -106,7 +110,7 @@ impl Gamut {
 
     /// Matrix from CIE XYZ to linear gamut RGB.
     pub fn from_xyz(self) -> Mat3 {
-        invert(&self.to_xyz())
+        mat3_invert(&self.to_xyz())
     }
 }
 
@@ -115,7 +119,7 @@ pub fn rgb_to_xyz(p: &[[f64; 2]; 4]) -> Mat3 {
     let xyz = |c: [f64; 2]| [c[0] / c[1], 1.0, (1.0 - c[0] - c[1]) / c[1]];
     let (r, g, b, w) = (xyz(p[0]), xyz(p[1]), xyz(p[2]), xyz(p[3]));
     let prim = [[r[0], g[0], b[0]], [r[1], g[1], b[1]], [r[2], g[2], b[2]]];
-    let s = apply3(&invert(&prim), w);
+    let s = mat3_apply(&mat3_invert(&prim), w);
     [
         [r[0] * s[0], g[0] * s[1], b[0] * s[2]],
         [r[1] * s[0], g[1] * s[1], b[1] * s[2]],
@@ -223,7 +227,7 @@ pub fn white_balance_gains(cc: &CameraColor, kelvin: f32, tint: f32) -> [f64; 3]
         &cc.color_matrix2,
         blend_weight(cc, kelvin),
     );
-    let n = apply3(&cm, [x / y, 1.0, (1.0 - x - y) / y]);
+    let n = mat3_apply(&cm, [x / y, 1.0, (1.0 - x - y) / y]);
     let g = [n[1] / n[0], 1.0, n[1] / n[2]];
     let mn = g[0].min(g[1]).min(g[2]);
     [
@@ -241,7 +245,7 @@ pub fn camera_to_gamut(cc: &CameraColor, kelvin: f32, gamut: Gamut) -> Mat3 {
         &cc.forward_matrix2,
         blend_weight(cc, kelvin),
     );
-    let mut m = mul(&gamut.from_xyz(), &fm);
+    let mut m = mat3_mul(&gamut.from_xyz(), &fm);
     for row in &mut m {
         row[2] = 1.0 - row[0] - row[1];
     }
@@ -517,11 +521,11 @@ impl Pipeline {
         for i in 0..3 {
             c[i] = ((rgb[i] as f64 - b) * self.gains[i] + b).min(self.white_clamp);
         }
-        let c1 = apply3(&self.matrix, c);
+        let c1 = mat3_apply(&self.matrix, c);
         let out = match &self.soft_clip {
             None => c1,
             Some(sc) => {
-                let c3 = apply3(&sc.m3, c);
+                let c3 = mat3_apply(&sc.m3, c);
                 let d = [c1[0] - b, c1[1] - b, c1[2] - b];
                 let sum = (d[0] + d[1] + d[2]).max(1e-4);
                 let mx = d[0].max(d[1]).max(d[2]);
@@ -594,7 +598,7 @@ mod tests {
             Gamut::P3D65,
         ] {
             let m = g.to_xyz();
-            let w = apply3(&m, [1.0, 1.0, 1.0]);
+            let w = mat3_apply(&m, [1.0, 1.0, 1.0]);
             assert!((w[1] - 1.0).abs() < 1e-9, "{g:?}: {w:?}");
             let p = g.primaries()[3];
             assert!((w[0] / (w[0] + w[1] + w[2]) - p[0]).abs() < 1e-6);
