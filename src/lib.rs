@@ -2,18 +2,27 @@
 //!
 //! A `.braw` file is a QuickTime container whose video track holds one
 //! intra-coded picture per frame. This crate reads the container
-//! ([`container`]) and decodes a picture into its coded planes
-//! ([`decode_frame`]: a 12-bit luma plane and two half-size chroma
-//! difference planes) and rebuilds full-resolution camera RGB from them
-//! ([`reconstruct`]).
+//! ([`container`]), decodes a picture into its coded planes ([`decode_frame`]:
+//! a 12-bit luma plane and two half-size chroma difference planes), rebuilds
+//! full-resolution camera RGB from them ([`reconstruct`]) and provides the
+//! colour transforms needed to display the result ([`color`]).
 //!
 //! The format is described in `docs/format.md`.
+//!
+//! ```no_run
+//! let mut clip = braw_rs::Clip::open("clip.braw").unwrap();
+//! let sample = clip.read_frame(0).unwrap();
+//! let frame = braw_rs::decode_frame(&sample).unwrap();
+//! println!("{}x{} coded, {} incomplete tiles", frame.width(), frame.height(), frame.incomplete_tiles.len());
+//! ```
 
 pub mod bits;
 pub mod camera;
+pub mod camera_color;
 pub mod codebook;
 #[allow(clippy::unreadable_literal)]
 pub mod codebook_data;
+pub mod color;
 pub mod container;
 pub mod deblock;
 pub mod decoder;
