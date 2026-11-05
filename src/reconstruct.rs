@@ -362,10 +362,10 @@ fn scatter(src: &[f32], hw: usize, hh: usize, w: usize, h: usize, site: (usize, 
 
 // ---------------------------------------------------------------- lattice
 
-fn axis(n: usize, c: f32) -> Vec<(isize, f32, f32)> {
+fn axis(n: usize, c: f64) -> Vec<(isize, f64, f64)> {
     (0..n)
         .map(|i| {
-            let t = (i as f32 - c) / 2.0;
+            let t = (i as f64 - c) / 2.0;
             let k0 = t.floor();
             let fr = t - k0;
             (k0 as isize, 1.0 - fr, fr)
@@ -373,20 +373,24 @@ fn axis(n: usize, c: f32) -> Vec<(isize, f32, f32)> {
         .collect()
 }
 
-fn upsample_lattice(yw: &PlaneF, c: &[f32], out: &mut PlaneF) {
+/// Lattice interpolation of one half-size plane `c` whose samples sit at
+/// `(2i + cy, 2j + cx)` in luma samples. Weights and sums in double
+/// precision.
+fn upsample_lattice(yw: &PlaneF, c: &[f32], centre: (f64, f64), out: &mut PlaneF) {
     let (w, h) = (yw.w, yw.h);
     let (hw, hh) = (w / 2, h / 2);
-    let (cy, cx) = (0.5f32, 1.0f32 / 6.0);
+    let (cy, cx) = centre;
     // luma weight at the chroma sample centres
-    let mut ys = vec![0f32; hw * hh];
+    let mut ys = vec![0f64; hw * hh];
     for i in 0..hh {
         for j in 0..hw {
-            ys[i * hw + j] = (1.0 - cy) * (1.0 - cx) * yw.at(2 * j, 2 * i)
-                + (1.0 - cy) * cx * yw.at(2 * j + 1, 2 * i)
-                + cy * (1.0 - cx) * yw.at(2 * j, 2 * i + 1)
-                + cy * cx * yw.at(2 * j + 1, 2 * i + 1);
+            ys[i * hw + j] = (1.0 - cy) * (1.0 - cx) * yw.at(2 * j, 2 * i) as f64
+                + (1.0 - cy) * cx * yw.at(2 * j + 1, 2 * i) as f64
+                + cy * (1.0 - cx) * yw.at(2 * j, 2 * i + 1) as f64
+                + cy * cx * yw.at(2 * j + 1, 2 * i + 1) as f64;
         }
     }
+    let cs: Vec<f64> = c.iter().map(|&v| v as f64).collect();
     let ay = axis(h, cy);
     let ax = axis(w, cx);
     let clampi = |k: isize, n: usize| k.clamp(0, n as isize - 1) as usize;
@@ -395,11 +399,11 @@ fn upsample_lattice(yw: &PlaneF, c: &[f32], out: &mut PlaneF) {
         let (y0, y1) = (clampi(ky, hh), clampi(ky + 1, hh));
         for (x, &(kx, b0, b1)) in ax.iter().enumerate() {
             let (x0, x1) = (clampi(kx, hw), clampi(kx + 1, hw));
-            let bil = |a: &[f32]| {
+            let bil = |a: &[f64]| {
                 a0 * (b0 * a[y0 * hw + x0] + b1 * a[y0 * hw + x1])
                     + a1 * (b0 * a[y1 * hw + x0] + b1 * a[y1 * hw + x1])
             };
-            row[x] = yw.at(x, r) * bil(c) / bil(&ys);
+            row[x] = (yw.at(x, r) as f64 * bil(&cs) / bil(&ys)) as f32;
         }
     });
 }
@@ -411,31 +415,90 @@ fn linearise_chroma(p: &CameraParams, c: f32) -> f32 {
     s * (p.decompand.eval(p.decompand.threshold + (4.0 * c).abs()) - p.chroma_zero)
 }
 
-/// Reconstruct linear camera RGB for the rectangle `crop` of the coded picture.
+/// Position `(cy, cx)` of the samples of each colour-difference plane inside
+/// their 2x2 cell of luma samples, at the scale of `frame`
+/// (`docs/format.md` section 10.5).
 ///
-/// The frame must have chroma planes half the size of the luma plane: any
-/// full-scale frame, and frames of the banded, four-colour and large layouts
-/// at a reduced scale. Reduced-scale frames are interpolated as if they were
-/// full-scale pictures of the smaller size, which approximates the expected
-/// reduced-scale output but does not reproduce it exactly.
-pub fn reconstruct(frame: &Frame, p: &CameraParams, crop: Rect) -> Result<Rgb> {
-    let (w, h) = (frame.width(), frame.height());
-    if crop.x + crop.width > w || crop.y + crop.height > h || crop.width == 0 || crop.height == 0 {
-        return Err(Error::InvalidArgument("crop outside the coded picture"));
-    }
-    let (hw, hh) = (w / 2, h / 2);
-    if (frame.chroma_width, frame.chroma_height) != (hw, hh) {
-        return Err(Error::InvalidArgument(
-            "chroma planes are not half the luma size (classic layout at a reduced scale)",
-        ));
+/// At full scale a plane sits on its native site (0 or 1 per axis) for the
+/// two-colour sensors and at `(1/2, 1/6)` for the four-colour sensors. A plane
+/// decoded at `1/f` of the full size averages `f` full-size samples per axis,
+/// which moves the sample to `((f - 1)/2 + c) / f`.
+pub fn lattice_centres(frame: &Frame, p: &CameraParams) -> [(f64, f64); 2] {
+    let (n, d) = frame.scale.ratio(frame.header.mode);
+    let f = d as f64 / n as f64;
+    let at = |c: f64| ((f - 1.0) / 2.0 + c) / f;
+    if p.method == ChromaMethod::Lattice {
+        let c = (at(0.5), at(1.0 / 6.0));
+        return [c, c];
     }
     let (s0, s1) = phase_sites(p.phase);
-    // full-resolution luma (codes or linear) and chroma planes
+    [
+        (at(s0.0 as f64), at(s0.1 as f64)),
+        (at(s1.0 as f64), at(s1.1 as f64)),
+    ]
+}
+
+/// Full-size luma and colour-difference planes ready for the per-pixel
+/// conversion, plus whether they are linear.
+struct Planes {
+    yk: PlaneF,
+    c0: PlaneF,
+    c1: PlaneF,
+    linear: bool,
+}
+
+/// Linear luma and its weight `max(Y - offset, floor)` for the linear methods.
+fn linear_luma(frame: &Frame, p: &CameraParams) -> (PlaneF, PlaneF) {
+    let (w, h) = (frame.width(), frame.height());
+    let mut yk = PlaneF::new(w, h);
+    let mut yw = PlaneF::new(w, h);
+    for (i, &y) in frame.luma.iter().enumerate() {
+        let yl = p.decompand.eval(y as f32);
+        yk.d[i] = yl;
+        yw.d[i] = (yl - p.chroma_offset).max(p.chroma_floor);
+    }
+    (yk, yw)
+}
+
+fn reduced_size_chroma(frame: &Frame) -> bool {
+    (frame.chroma_width, frame.chroma_height) == (frame.width(), frame.height())
+}
+
+fn planes(frame: &Frame, p: &CameraParams) -> Result<Planes> {
+    let (w, h) = (frame.width(), frame.height());
+    let (hw, hh) = (w / 2, h / 2);
     let mut yk = PlaneF::new(w, h);
     let mut c0 = PlaneF::new(w, h);
     let mut c1 = PlaneF::new(w, h);
-    match p.method {
-        ChromaMethod::LumaGuided => {
+    let linear = p.linear_input();
+    // Classic layout at a reduced scale: the colour differences already have
+    // the luma size and are used as they are.
+    if reduced_size_chroma(frame) {
+        if linear {
+            return Err(Error::InvalidArgument(
+                "full-size chroma planes with a linear-light method",
+            ));
+        }
+        for (d, &y) in yk.d.iter_mut().zip(&frame.luma) {
+            *d = y as f32;
+        }
+        for (d, &v) in c0.d.iter_mut().zip(&frame.chroma[0]) {
+            *d = v as f32;
+        }
+        for (d, &v) in c1.d.iter_mut().zip(&frame.chroma[1]) {
+            *d = v as f32;
+        }
+        return Ok(Planes { yk, c0, c1, linear });
+    }
+    if (frame.chroma_width, frame.chroma_height) != (hw, hh) {
+        return Err(Error::InvalidArgument(
+            "chroma planes are neither half nor full luma size",
+        ));
+    }
+    let reduced = frame.scale != crate::scale::Scale::Full;
+    let (s0, s1) = phase_sites(p.phase);
+    match (p.method, reduced) {
+        (ChromaMethod::LumaGuided, false) => {
             for (d, &y) in yk.d.iter_mut().zip(&frame.luma) {
                 *d = y as f32;
             }
@@ -458,7 +521,12 @@ pub fn reconstruct(frame: &Frame, p: &CameraParams, crop: Rect) -> Result<Rgb> {
                 &mut c1,
             );
         }
-        ChromaMethod::Ratio => {
+        (ChromaMethod::LumaGuided, true) => {
+            return Err(Error::InvalidArgument(
+                "luma-guided reconstruction of a reduced frame with half-size chroma",
+            ));
+        }
+        (ChromaMethod::Ratio, false) => {
             let mut yw = PlaneF::new(w, h);
             let (off, flo) = (p.chroma_offset as i32, p.chroma_floor as i32);
             for (i, &y) in frame.luma.iter().enumerate() {
@@ -469,13 +537,9 @@ pub fn reconstruct(frame: &Frame, p: &CameraParams, crop: Rect) -> Result<Rgb> {
             let cs1: Vec<f32> = frame.chroma[1].iter().map(|&v| v as f32).collect();
             ratio_planes(&yw, &cs0, &cs1, hw, hh, s0, s1, &mut c0, &mut c1);
         }
-        ChromaMethod::RatioLinear => {
-            let mut yw = PlaneF::new(w, h);
-            for (i, &y) in frame.luma.iter().enumerate() {
-                let yl = p.decompand.eval(y as f32);
-                yk.d[i] = yl;
-                yw.d[i] = (yl - p.chroma_offset).max(p.chroma_floor);
-            }
+        (ChromaMethod::RatioLinear, false) => {
+            let (l, yw) = linear_luma(frame, p);
+            yk = l;
             let cs0: Vec<f32> = frame.chroma[0]
                 .iter()
                 .map(|&v| linearise_chroma(p, v as f32))
@@ -486,36 +550,67 @@ pub fn reconstruct(frame: &Frame, p: &CameraParams, crop: Rect) -> Result<Rgb> {
                 .collect();
             ratio_planes(&yw, &cs0, &cs1, hw, hh, s0, s1, &mut c0, &mut c1);
         }
-        ChromaMethod::Lattice => {
-            let mut yw = PlaneF::new(w, h);
-            for (i, &y) in frame.luma.iter().enumerate() {
-                let yl = p.decompand.eval(y as f32);
-                yk.d[i] = yl;
-                yw.d[i] = (yl - p.chroma_offset).max(p.chroma_floor);
-            }
-            let cs0: Vec<f32> = frame.chroma[0]
-                .iter()
-                .map(|&v| linearise_chroma(p, v as f32))
-                .collect();
-            let cs1: Vec<f32> = frame.chroma[1]
-                .iter()
-                .map(|&v| linearise_chroma(p, v as f32))
-                .collect();
-            upsample_lattice(&yw, &cs0, &mut c0);
-            upsample_lattice(&yw, &cs1, &mut c1);
+        // Colour-ratio cameras at a reduced scale, and four-colour cameras at
+        // any scale: lattice interpolation, in code values for the ratio
+        // method and in linear light otherwise.
+        (method, _) => {
+            let [k0, k1] = lattice_centres(frame, p);
+            let (yw, cs0, cs1): (PlaneF, Vec<f32>, Vec<f32>) = if method == ChromaMethod::Ratio {
+                let mut yw = PlaneF::new(w, h);
+                for (i, &y) in frame.luma.iter().enumerate() {
+                    yk.d[i] = y as f32;
+                    yw.d[i] = (y as f32 - p.chroma_offset).max(p.chroma_floor);
+                }
+                (
+                    yw,
+                    frame.chroma[0].iter().map(|&v| v as f32).collect(),
+                    frame.chroma[1].iter().map(|&v| v as f32).collect(),
+                )
+            } else {
+                let (l, yw) = linear_luma(frame, p);
+                yk = l;
+                (
+                    yw,
+                    frame.chroma[0]
+                        .iter()
+                        .map(|&v| linearise_chroma(p, v as f32))
+                        .collect(),
+                    frame.chroma[1]
+                        .iter()
+                        .map(|&v| linearise_chroma(p, v as f32))
+                        .collect(),
+                )
+            };
+            upsample_lattice(&yw, &cs0, k0, &mut c0);
+            upsample_lattice(&yw, &cs1, k1, &mut c1);
         }
     }
-    // per-pixel conversion
+    Ok(Planes { yk, c0, c1, linear })
+}
+
+/// Per-pixel conversion of full-size planes to linear RGB: `yk`, `c0`, `c1`
+/// return the luma and colour differences of output pixel `(xi, ri)`.
+fn convert<Fy, F0, F1>(
+    p: &CameraParams,
+    linear: bool,
+    width: usize,
+    height: usize,
+    yk: Fy,
+    c0: F0,
+    c1: F1,
+) -> Rgb
+where
+    Fy: Fn(usize, usize) -> f32 + Sync,
+    F0: Fn(usize, usize) -> f32 + Sync,
+    F1: Fn(usize, usize) -> f32 + Sync,
+{
     let (a, b) = p.ycc;
-    let linear = p.linear_input();
-    let mut data = vec![0f32; crop.width * crop.height * 3];
+    let mut data = vec![0f32; width * height * 3];
     let kernel = |(ri, row): (usize, &mut [f32])| {
-        let r = crop.y + ri;
-        for xi in 0..crop.width {
-            let x = crop.x + xi;
-            let y = yk.at(x, r);
-            let mut u = c0.at(x, r);
-            let mut v = c1.at(x, r);
+        for xi in 0..width {
+            let y = yk(xi, ri);
+            let mut u = c0(xi, ri);
+            let mut v = c1(xi, ri);
             if let Some(sc) = &p.shadow_chroma {
                 let d = y - sc.black;
                 let t = ((d - sc.start) * sc.slope).clamp(0.0, 1.0);
@@ -539,18 +634,46 @@ pub fn reconstruct(frame: &Frame, p: &CameraParams, crop: Rect) -> Result<Rgb> {
     #[cfg(feature = "parallel")]
     {
         use rayon::prelude::*;
-        data.par_chunks_mut(crop.width * 3)
-            .enumerate()
-            .for_each(kernel);
+        data.par_chunks_mut(width * 3).enumerate().for_each(kernel);
     }
     #[cfg(not(feature = "parallel"))]
-    data.chunks_mut(crop.width * 3).enumerate().for_each(kernel);
-    Ok(Rgb {
-        width: crop.width,
-        height: crop.height,
+    data.chunks_mut(width * 3).enumerate().for_each(kernel);
+    Rgb {
+        width,
+        height,
         data,
         black: p.black,
-    })
+    }
+}
+
+fn check_crop(frame: &Frame, crop: Rect) -> Result<()> {
+    let (w, h) = (frame.width(), frame.height());
+    if crop.x + crop.width > w || crop.y + crop.height > h || crop.width == 0 || crop.height == 0 {
+        return Err(Error::InvalidArgument("crop outside the coded picture"));
+    }
+    Ok(())
+}
+
+/// Reconstruct linear camera RGB for the rectangle `crop` of the decoded
+/// picture, at the scale the frame was decoded at (`crop` in samples of that
+/// scale, see [`crate::Scale::apply`]).
+///
+/// Full-scale frames use the method of `p`. Reduced frames of the classic
+/// layout carry colour differences at the luma size and need no
+/// interpolation; reduced frames of the colour-ratio cameras are interpolated
+/// on a lattice, like the four-colour cameras (`docs/format.md` section 10.5).
+pub fn reconstruct(frame: &Frame, p: &CameraParams, crop: Rect) -> Result<Rgb> {
+    check_crop(frame, crop)?;
+    let pl = planes(frame, p)?;
+    Ok(convert(
+        p,
+        pl.linear,
+        crop.width,
+        crop.height,
+        |x, r| pl.yk.at(crop.x + x, crop.y + r),
+        |x, r| pl.c0.at(crop.x + x, crop.y + r),
+        |x, r| pl.c1.at(crop.x + x, crop.y + r),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

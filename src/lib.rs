@@ -10,7 +10,8 @@
 //! saturation soft clip, transfer function; see [`color::Pipeline`]).
 //!
 //! Frames can be decoded at a half, quarter or eighth of their size
-//! straight from the coefficients ([`decode_frame_scaled`], [`Scale`]).
+//! straight from the coefficients ([`decode_frame_scaled`], [`Scale`]) and
+//! reconstructed at that size.
 //!
 //! The format is described in `docs/format.md`.
 //!

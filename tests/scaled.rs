@@ -1,7 +1,8 @@
-//! Bit-exactness of the reduced decode scales against expected decodes.
-//! Needs `BRAW_FIXTURES` with a `scaled/` directory holding `INDEX.txt`
-//! (`<name> <offset> <size>` per clip), `<name>.frame` and
-//! `<name>_{half,qrtr,eith}.decoded`; skipped otherwise.
+//! The reduced decode scales against expected decodes and expected
+//! reduced-scale RGB. Needs `BRAW_FIXTURES` with a `scaled/` directory
+//! holding `INDEX.txt` (`<name> <offset> <size>` per clip), `<name>.frame`,
+//! `<name>_{half,qrtr,eith}.decoded`, and for the reconstruction test
+//! `<name>.P.bin` and `<name>_{half,qrtr,eith}.processed`; skipped otherwise.
 
 use braw_rs::Scale;
 use std::path::PathBuf;
@@ -95,4 +96,86 @@ fn reduced_scales_match_expected() {
         }
     }
     assert!(failures.is_empty(), "mismatching decodes: {failures:?}");
+}
+
+mod common;
+
+/// Reconstruction of the reduced decodes against the expected reduced-scale
+/// output: `scaled/<name>.P.bin` is the full-scale parameter block of the
+/// clip, `scaled/<name>_<scale>.processed` the expected RGB.
+#[test]
+fn reduced_reconstruction_matches_expected() {
+    use braw_rs::reconstruct::{Rect, reconstruct};
+    let Some(dir) = fixtures() else {
+        eprintln!("BRAW_FIXTURES not set; skipping");
+        return;
+    };
+    let idx = std::fs::read_to_string(dir.join("INDEX.txt")).expect("INDEX.txt");
+    let only = std::env::var("BRAW_ONLY").ok();
+    let mut failures = Vec::new();
+    for line in idx.lines() {
+        let name = line.split_whitespace().next().unwrap();
+        if only.as_deref().is_some_and(|o| !name.contains(o)) {
+            continue;
+        }
+        let Ok(pb) = std::fs::read(dir.join(format!("{name}.P.bin"))) else {
+            continue;
+        };
+        let p = common::P(pb);
+        if common::desqueeze_2x(&p) {
+            eprintln!("{name}: anamorphic clip; skipped");
+            continue;
+        }
+        let cp = common::params(&p);
+        let full = common::crop(&p);
+        let sample = std::fs::read(dir.join(format!("{name}.frame"))).unwrap();
+        for (sc, tag) in [
+            (Scale::Half, "half"),
+            (Scale::Quarter, "qrtr"),
+            (Scale::Eighth, "eith"),
+        ] {
+            let Ok(expect) = std::fs::read(dir.join(format!("{name}_{tag}.processed"))) else {
+                continue;
+            };
+            let frame = braw_rs::decode_frame_scaled(&sample, sc).unwrap();
+            let mode = frame.header.mode;
+            let a = |v: usize| frame.scale.apply(mode, v as u32) as usize;
+            let crop = Rect {
+                x: a(full.x),
+                y: a(full.y),
+                width: a(full.width),
+                height: a(full.height),
+            };
+            let rgb = match reconstruct(&frame, &cp, crop) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("{name} {tag}: {e}");
+                    failures.push(format!("{name}_{tag}"));
+                    continue;
+                }
+            };
+            // the expected buffers carry up to a few kilobytes of padding
+            let need = rgb.width * rgb.height * 12;
+            if expect.len() < need || expect.len() > need + 4096 {
+                eprintln!(
+                    "{name} {tag}: reconstructed {}x{} does not match the expected size",
+                    rgb.width, rgb.height
+                );
+                failures.push(format!("{name}_{tag}"));
+                continue;
+            }
+            let (max_err, n_bad) = common::compare(&p, &rgb, &expect);
+            eprintln!(
+                "{name} {tag}: {:?} {}x{} max abs err {max_err:.3e} samples over 1e-3: {n_bad}",
+                cp.method, rgb.width, rgb.height
+            );
+            if max_err > 1e-5 {
+                failures.push(format!("{name}_{tag}"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "mismatching reconstructions: {failures:?}"
+    );
 }
