@@ -11,6 +11,7 @@ pub mod codebook;
 #[allow(clippy::unreadable_literal)]
 pub mod codebook_data;
 pub mod container;
+pub mod deblock;
 pub mod error;
 pub mod header;
 pub mod idct;
