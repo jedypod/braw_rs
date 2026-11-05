@@ -364,6 +364,278 @@ pub fn chroma12x6(coef: &[i16; 72], hs: &[f32; 12], vs: &[f32; 6], dst: &mut [i1
     }
 }
 
+// ----------------------------------------------------------------------
+// Reduced-resolution transforms (`docs/format.md` section 8.4).
+//
+// A reduced scale evaluates the inverse transform on the block averages of
+// 2, 4 or 8 neighbouring samples instead of on the samples themselves. The
+// averaged basis functions are folded into the constants below, so each
+// pass is a short matrix product on the coefficients. As for the full
+// transforms, bit-exact output depends on the operand order and rounding
+// written here.
+// ----------------------------------------------------------------------
+
+/// Truncate toward zero like a packed float-to-integer conversion: values
+/// outside the 32-bit range (and NaN) give `i32::MIN`.
+#[inline]
+fn cvtt(z: f32) -> i32 {
+    if z.is_nan() || z >= 2147483648.0 || z <= -2147483904.0 {
+        i32::MIN
+    } else {
+        z as i32
+    }
+}
+
+/// Luma output of the half and quarter scales: truncated, saturated to 16
+/// bits and limited to 4095. There is no lower limit; a negative value is
+/// kept as its two's-complement 16-bit pattern.
+#[inline]
+fn luma_out_reduced(z: f32) -> u16 {
+    cvtt(z).clamp(-32768, 32767).min(4095) as i16 as u16
+}
+
+// Averaged 8-point basis: constant `a` is for horizontal frequency `a`.
+const H4_0: f32 = 0.35355338;
+const H4_1: [f32; 8] = [
+    0.0,
+    0.45306373,
+    0.32664075,
+    0.15909483,
+    0.0,
+    -0.10630376,
+    -0.13529903,
+    -0.09011998,
+];
+const H4_2: [f32; 8] = [
+    0.0,
+    0.18766513,
+    0.0,
+    -0.38408887,
+    0.0,
+    0.25664,
+    0.0,
+    -0.037328918,
+];
+
+/// 8 coefficients to 4 outputs (pairwise averages of the 8-point inverse).
+/// The first pass sums the odd terms one after another, the second pass
+/// sums them in two pairs.
+#[inline]
+fn fold8to4(c: [f32; 8], second: bool) -> [f32; 4] {
+    let e = c[2] * H4_1[2] + c[6] * H4_1[6];
+    let (o0, o1) = if second {
+        (
+            (c[1] * H4_1[1] + c[3] * H4_1[3]) + (c[5] * H4_1[5] + c[7] * H4_1[7]),
+            (c[1] * H4_2[1] + c[3] * H4_2[3]) + (c[5] * H4_2[5] + c[7] * H4_2[7]),
+        )
+    } else {
+        (
+            ((c[1] * H4_1[1] + c[3] * H4_1[3]) + c[5] * H4_1[5]) + c[7] * H4_1[7],
+            ((c[1] * H4_2[1] + c[3] * H4_2[3]) + c[5] * H4_2[5]) + c[7] * H4_2[7],
+        )
+    };
+    let d = c[0];
+    let dp = d + e;
+    let dm = d - e;
+    [dp + o0, dm + o1, dm - o1, dp - o0]
+}
+
+/// Luma 8x8 block of versions 1-2 to its 4x4 half-scale output.
+pub fn luma8x8_to4x4_v1(coef: &[i16; 64], dst: &mut [u16], stride: usize) {
+    let mut h = [[0f32; 8]; 4]; // h[n][b]
+    for b in 0..8 {
+        let mut c = [0f32; 8];
+        for (a, v) in c.iter_mut().enumerate() {
+            *v = coef[8 * a + b] as f32;
+        }
+        c[0] *= H4_0;
+        let o = fold8to4(c, false);
+        for n in 0..4 {
+            h[n][b] = o[n];
+        }
+    }
+    for (n, g) in h.iter().enumerate() {
+        let mut c = *g;
+        c[0] = c[0] * H4_0 + LEVEL_SHIFT;
+        let rows = fold8to4(c, true);
+        for (m, z) in rows.iter().enumerate() {
+            dst[m * stride + n] = luma_out_reduced(*z);
+        }
+    }
+}
+
+// Averaged-by-four 8-point basis (odd frequencies only).
+const H2_1: f32 = 0.32036445;
+const H2_3: f32 = 0.112497024;
+const H2_5: f32 = 0.07516811;
+const H2_7: f32 = 0.06372445;
+
+/// Luma 8x8 block of versions 1-2 to its 2x2 quarter-scale output.
+pub fn luma8x8_to2x2_v1(coef: &[i16; 64], dst: &mut [u16], stride: usize) {
+    let mut h = [[0f32; 8]; 2]; // h[n][b]
+    for b in 0..8 {
+        let c = |a: usize| coef[8 * a + b] as f32;
+        let d = c(0) * H4_0;
+        let o = ((c(1) * H2_1 - c(3) * H2_3) + c(5) * H2_5) - c(7) * H2_7;
+        h[0][b] = d + o;
+        h[1][b] = d - o;
+    }
+    for (n, g) in h.iter().enumerate() {
+        let l0 = g[0] * H4_0 + g[4] * 0.0;
+        let l1 = g[1] * H2_1 + g[5] * H2_5;
+        let l3 = g[3] * -H2_3 + g[7] * -H2_7;
+        let l1n = g[1] * -H2_1 + g[5] * -H2_5;
+        let l3n = g[3] * H2_3 + g[7] * H2_7;
+        dst[n] = luma_out_reduced(((l0 + l1) + l3) + LEVEL_SHIFT);
+        dst[stride + n] = luma_out_reduced(((l0 + l1n) + l3n) + LEVEL_SHIFT);
+    }
+}
+
+/// Luma 8x8 block of versions 1-2 to its single eighth-scale sample: only
+/// the dequantised DC `dc` contributes.
+pub fn luma8x8_to1x1_v1(dc: i16) -> u16 {
+    let z = dc as f32 * 0.125 + LEVEL_SHIFT;
+    let z = if z < 0.0 { 0.0 } else { z.min(4095.0) };
+    z as i32 as u16
+}
+
+/// Chroma 8x4 block of versions 1-2 (`coef[4a+b]`, one plane) to its 4x2
+/// quarter-scale output, values -2048..2047.
+pub fn chroma8x4_to4x2_v1(coef: &[i16; 32], dst: &mut [i16], stride: usize) {
+    let mut h = [[0f32; 4]; 4]; // h[n][b]
+    for b in 0..4 {
+        let mut c = [0f32; 8];
+        for (a, v) in c.iter_mut().enumerate() {
+            *v = coef[4 * a + b] as f32;
+        }
+        c[0] *= H4_0;
+        let o = fold8to4(c, false);
+        for n in 0..4 {
+            h[n][b] = o[n];
+        }
+    }
+    for (n, g) in h.iter().enumerate() {
+        let v0 = g[0] * 0.5;
+        let v1 = g[1] * 0.46193975;
+        let s = v0 + v1;
+        let d = v0 - v1;
+        let t = g[3] * 0.19134171;
+        dst[n] = chroma_out(s - t, -2048, 2047);
+        dst[stride + n] = chroma_out(t + d, -2048, 2047);
+    }
+}
+
+/// Round half away from zero with a bias just under one half, truncate and
+/// clamp to -2048..2047 (the eighth-scale chroma output).
+#[inline]
+fn chroma_out_eighth(x: f32) -> i16 {
+    let t = (x + 0.49999997f32.copysign(x)).trunc();
+    let t = if t < -2048.0 { -2048.0 } else { t.min(2047.0) };
+    t as i32 as i16
+}
+
+/// Chroma 8x4 block of versions 1-2 (`coef[4a+b]`, one plane) to its two
+/// eighth-scale samples `dst[0..2]`.
+pub fn chroma8x4_to1x2_v1(coef: &[i16; 32], dst: &mut [i16]) {
+    let c = |i: usize| coef[i] as f32;
+    let f = (c(4) * 0.16018221 + c(20) * 0.037584055) + (c(12) * -0.16018222 - c(28) * 0.031862225);
+    let d = c(0) * 0.17677669;
+    dst[0] = chroma_out_eighth(d + f);
+    dst[1] = chroma_out_eighth(d - f);
+}
+
+/// One-dimensional kernel of the reduced transforms of the banded,
+/// four-colour and large layouts: 1, 2, 4 or 8 points. Inputs are already
+/// scaled; the 8-point kernel is the one of the full 8x8 transform.
+#[inline]
+fn reduced_kernel(x: &[f32], out: &mut [f32]) {
+    match x.len() {
+        1 => out[0] = x[0],
+        2 => {
+            out[0] = x[0] + x[1];
+            out[1] = x[0] - x[1];
+        }
+        4 => {
+            let s = x[0] + x[2];
+            let d = x[0] - x[2];
+            let t = (x[1] - x[3]) * H;
+            let u = (x[1] + x[3]) + t;
+            out[0] = s + u;
+            out[1] = d + t;
+            out[2] = d - t;
+            out[3] = s - u;
+        }
+        8 => out.copy_from_slice(&idct8_v5(x.try_into().unwrap())),
+        _ => unreachable!(),
+    }
+}
+
+/// Separable reduced transform of a `na` x `nb` coefficient block
+/// (`coef[nb*a + b]`, `a` horizontal): the first pass runs along `a` with
+/// scales `sa`, the second along `b` with scales `sb` applied to the first
+/// pass results. Returns the samples row-major, `nb` rows of `na`.
+fn reduced_2d(coef: &[i16], na: usize, nb: usize, sa: &[f32], sb: &[f32], out: &mut [f32]) {
+    let mut t = [[0f32; 8]; 8]; // t[n][b]
+    let mut k = [0f32; 8];
+    let mut o = [0f32; 8];
+    for b in 0..nb {
+        for a in 0..na {
+            k[a] = coef[nb * a + b] as f32 * sa[a];
+        }
+        reduced_kernel(&k[..na], &mut o[..na]);
+        for n in 0..na {
+            t[n][b] = o[n];
+        }
+    }
+    for n in 0..na {
+        for b in 0..nb {
+            k[b] = t[n][b] * sb[b];
+        }
+        reduced_kernel(&k[..nb], &mut o[..nb]);
+        for r in 0..nb {
+            out[r * na + n] = o[r];
+        }
+    }
+}
+
+/// Reduced luma transform: an `n` x `n` block to `n` x `n` samples of `dst`.
+pub fn luma_reduced(
+    coef: &[i16],
+    n: usize,
+    sa: &[f32],
+    sb: &[f32],
+    dst: &mut [u16],
+    stride: usize,
+) {
+    let mut z = [0f32; 64];
+    reduced_2d(coef, n, n, sa, sb, &mut z);
+    for r in 0..n {
+        for c in 0..n {
+            dst[r * stride + c] = luma_out(z[r * n + c]);
+        }
+    }
+}
+
+/// Reduced chroma transform: `na` x `nb` coefficients to `nb` rows of `na`
+/// samples, values -2048..2047.
+pub fn chroma_reduced(
+    coef: &[i16],
+    na: usize,
+    nb: usize,
+    sa: &[f32],
+    sb: &[f32],
+    dst: &mut [i16],
+    stride: usize,
+) {
+    let mut z = [0f32; 64];
+    reduced_2d(coef, na, nb, sa, sb, &mut z);
+    for r in 0..nb {
+        for c in 0..na {
+            dst[r * stride + c] = chroma_out(z[r * na + c], -2048, 2047);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
