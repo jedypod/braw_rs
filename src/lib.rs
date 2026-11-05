@@ -9,6 +9,9 @@
 //! pass or one stage at a time (white balance, camera to XYZ or output gamut,
 //! saturation soft clip, transfer function; see [`color::Pipeline`]).
 //!
+//! Frames can be decoded at a half, quarter or eighth of their size
+//! straight from the coefficients ([`decode_frame_scaled`], [`Scale`]).
+//!
 //! The format is described in `docs/format.md`.
 //!
 //! ```no_run
@@ -34,15 +37,19 @@ pub mod idct;
 pub mod noise;
 pub mod quant;
 pub mod reconstruct;
+pub mod scale;
 #[allow(clippy::unreadable_literal, clippy::excessive_precision)]
 pub mod tables;
 pub mod tile;
 
 pub use container::{Clip, ClipMetadata, FrameMetadata, MetaValue};
-pub use decoder::{Frame, decode_frame, decode_picture};
+pub use decoder::{
+    Frame, decode_frame, decode_frame_scaled, decode_picture, decode_picture_scaled,
+};
 pub use error::{Error, Result};
 pub use header::{FrameHeader, Mode};
 pub use reconstruct::{CameraParams, Rgb, reconstruct as reconstruct_rgb};
+pub use scale::Scale;
 
 /// QuickTime sample description FourCCs of Blackmagic RAW video tracks.
 pub const FOURCCS: [&[u8; 4]; 2] = [b"brxq", b"brvn"];

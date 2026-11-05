@@ -5,23 +5,36 @@ use crate::error::Result;
 use crate::header::{self, FrameHeader};
 use crate::noise::Amplitudes;
 use crate::quant::Quant;
+use crate::scale::{Scale, mb_geometry};
 use crate::tile::{FrameContext, Scales, TileOutput, decode_tile};
 
 /// A decoded frame: the coded planes before any colour processing.
 ///
-/// The luma plane holds 12-bit codes (`0..=4095`); the two chroma planes
-/// are half size in both directions and hold signed differences. What the
-/// planes mean in terms of sensor colours depends on the camera and is
-/// described by [`crate::reconstruct`].
+/// The luma plane holds 12-bit codes (`0..=4095`) and the two chroma planes
+/// hold signed differences. At the full scale the chroma planes are half the
+/// luma size in both directions; at a reduced scale the plane sizes follow
+/// [`crate::scale::mb_geometry`]. What the planes mean in terms of sensor
+/// colours depends on the camera and is described by [`crate::reconstruct`].
 #[derive(Clone, Debug)]
 pub struct Frame {
     /// The parsed header.
     pub header: FrameHeader,
-    /// Luma plane, `coded_width` x `coded_height`, row-major.
+    /// The scale the planes were decoded at (see [`Scale::effective`]).
+    pub scale: Scale,
+    /// Luma plane, `luma_width` x `luma_height`, row-major.
     pub luma: Vec<u16>,
-    /// Chroma planes, each `coded_width/2` x `coded_height/2`, row-major.
+    /// Width of the luma plane.
+    pub luma_width: usize,
+    /// Height of the luma plane.
+    pub luma_height: usize,
+    /// Chroma planes, each `chroma_width` x `chroma_height`, row-major.
     pub chroma: [Vec<i16>; 2],
-    /// Deblocking side codes, `side_bytes()` per macroblock, row-major.
+    /// Width of each chroma plane.
+    pub chroma_width: usize,
+    /// Height of each chroma plane.
+    pub chroma_height: usize,
+    /// Deblocking side codes, `side_bytes()` per macroblock, row-major
+    /// (empty at the scales that are not deblocked).
     pub side: Vec<u8>,
     /// Tiles `(col, row)` whose streams ended early; their remaining
     /// macroblocks hold zeros.
@@ -29,26 +42,37 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// Width of the coded luma plane.
+    /// Width of the luma plane.
     pub fn width(&self) -> usize {
-        self.header.coded_width as usize
+        self.luma_width
     }
 
-    /// Height of the coded luma plane.
+    /// Height of the luma plane.
     pub fn height(&self) -> usize {
-        self.header.coded_height as usize
+        self.luma_height
     }
 }
 
-/// Decode one frame sample (a QuickTime sample of the video track).
+/// Decode one frame sample (a QuickTime sample of the video track) at full scale.
 pub fn decode_frame(sample: &[u8]) -> Result<Frame> {
-    let fs = header::split_sample(sample)?;
-    decode_picture(fs.picture)
+    decode_frame_scaled(sample, Scale::Full)
 }
 
-/// Decode a coded picture (the `braw` atom of a frame sample).
+/// Decode one frame sample at `scale`.
+pub fn decode_frame_scaled(sample: &[u8], scale: Scale) -> Result<Frame> {
+    let fs = header::split_sample(sample)?;
+    decode_picture_scaled(fs.picture, scale)
+}
+
+/// Decode a coded picture (the `braw` atom of a frame sample) at full scale.
 pub fn decode_picture(picture: &[u8]) -> Result<Frame> {
+    decode_picture_scaled(picture, Scale::Full)
+}
+
+/// Decode a coded picture at `scale`.
+pub fn decode_picture_scaled(picture: &[u8], scale: Scale) -> Result<Frame> {
     let h = header::parse_header(picture)?;
+    let scale = scale.effective(h.mode);
     let picture = &picture[..h.atom_len.min(picture.len())];
     let quant = Quant::new(&h);
     let amps = Amplitudes::new(
@@ -68,72 +92,93 @@ pub fn decode_picture(picture: &[u8]) -> Result<Frame> {
         scales: Scales::for_mode(h.mode),
         weights,
         picture,
+        scale,
     };
     let tiles: Vec<(u32, u32)> = (0..h.tile_cols as u32)
         .flat_map(|c| (0..h.tile_rows as u32).map(move |r| (c, r)))
         .collect();
     let outputs: Vec<TileOutput> = run_tiles(&ctx, &tiles);
 
-    let cw = h.coded_width as usize;
-    let ch = h.coded_height as usize;
-    let mut luma = vec![0u16; cw * ch];
-    let mut chroma = [vec![0i16; cw * ch / 4], vec![0i16; cw * ch / 4]];
-    let sb = h.side_bytes();
+    let g = mb_geometry(h.mode, scale);
     let mbs_x = h.mbs_x() as usize;
-    let mut side = vec![0xffu8; mbs_x * h.mbs_y() as usize * sb];
+    let mbs_y = h.mbs_y() as usize;
+    let (lw, lh) = (mbs_x * g.luma.0, mbs_y * g.luma.1);
+    let (cw, ch) = (mbs_x * g.chroma.0, mbs_y * g.chroma.1);
+    let mut luma = vec![0u16; lw * lh];
+    let mut chroma = [vec![0i16; cw * ch], vec![0i16; cw * ch]];
+    let sb = h.side_bytes();
+    let full = scale == Scale::Full;
+    // the full scale, and the half scale of the large layout, are deblocked
+    let deblocked = full || (h.mode == header::Mode::Large && scale == Scale::Half);
+    let mut side = vec![0xffu8; if deblocked { mbs_x * mbs_y * sb } else { 0 }];
     let mut incomplete = Vec::new();
-    let col_x: Vec<usize> = h
+    // first macroblock column of each tile column
+    let col_mb: Vec<usize> = h
         .tile_widths
         .iter()
         .scan(0usize, |acc, &w| {
             let x = *acc;
-            *acc += w as usize;
+            *acc += (w / h.mb_width()) as usize;
             Some(x)
         })
         .collect();
+    let mb_rows = (h.tile_height / h.mb_height()) as usize;
     for t in &outputs {
-        let x0 = col_x[t.col as usize];
-        let y0 = t.row as usize * h.tile_height as usize;
+        let mbx0 = col_mb[t.col as usize];
+        let mby0 = t.row as usize * mb_rows;
+        let x0 = mbx0 * g.luma.0;
+        let y0 = mby0 * g.luma.1;
         for y in 0..t.height {
-            luma[(y0 + y) * cw + x0..(y0 + y) * cw + x0 + t.width]
+            luma[(y0 + y) * lw + x0..(y0 + y) * lw + x0 + t.width]
                 .copy_from_slice(&t.luma[y * t.width..(y + 1) * t.width]);
         }
-        let (tw2, th2) = (t.width / 2, t.height / 2);
+        let (tcw, tch) = (t.chroma_width, t.chroma_height);
+        let cx0 = mbx0 * g.chroma.0;
+        let cy0 = mby0 * g.chroma.1;
         for (dst, src) in chroma.iter_mut().zip(&t.chroma) {
-            for y in 0..th2 {
-                let d = (y0 / 2 + y) * (cw / 2) + x0 / 2;
-                dst[d..d + tw2].copy_from_slice(&src[y * tw2..(y + 1) * tw2]);
+            for y in 0..tch {
+                let d = (cy0 + y) * cw + cx0;
+                dst[d..d + tcw].copy_from_slice(&src[y * tcw..(y + 1) * tcw]);
             }
         }
-        let mbw = t.width / h.mb_width() as usize;
-        let mbh = t.height / h.mb_height() as usize;
-        let mbx0 = x0 / h.mb_width() as usize;
-        let mby0 = y0 / h.mb_height() as usize;
-        for my in 0..mbh {
-            let d = ((mby0 + my) * mbs_x + mbx0) * sb;
-            side[d..d + mbw * sb].copy_from_slice(&t.side[my * mbw * sb..(my + 1) * mbw * sb]);
+        if deblocked {
+            let mbw = t.width / g.luma.0;
+            let mbh = t.height / g.luma.1;
+            for my in 0..mbh {
+                let d = ((mby0 + my) * mbs_x + mbx0) * sb;
+                side[d..d + mbw * sb].copy_from_slice(&t.side[my * mbw * sb..(my + 1) * mbw * sb]);
+            }
         }
         if !t.complete {
             incomplete.push((t.col, t.row));
         }
     }
-    {
+    if deblocked {
         let mut plane = Plane {
             y: &mut luma,
-            stride: cw,
+            stride: lw,
         };
         let codes = SideCodes {
             data: &side,
             mbs_x,
             bytes_per_mb: sb,
         };
-        deblock::frame(&mut plane, &codes, &weights, &h);
+        if full {
+            deblock::frame(&mut plane, &codes, &weights, &h);
+        } else {
+            deblock::frame_large(&mut plane, &codes, &weights, &h, 16);
+        }
     }
     incomplete.sort_unstable();
     Ok(Frame {
         header: h,
+        scale,
         luma,
+        luma_width: lw,
+        luma_height: lh,
         chroma,
+        chroma_width: cw,
+        chroma_height: ch,
         side,
         incomplete_tiles: incomplete,
     })
