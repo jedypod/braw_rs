@@ -412,12 +412,23 @@ fn linearise_chroma(p: &CameraParams, c: f32) -> f32 {
 }
 
 /// Reconstruct linear camera RGB for the rectangle `crop` of the coded picture.
+///
+/// The frame must have chroma planes half the size of the luma plane: any
+/// full-scale frame, and frames of the banded, four-colour and large layouts
+/// at a reduced scale. Reduced-scale frames are interpolated as if they were
+/// full-scale pictures of the smaller size, which approximates the expected
+/// reduced-scale output but does not reproduce it exactly.
 pub fn reconstruct(frame: &Frame, p: &CameraParams, crop: Rect) -> Result<Rgb> {
     let (w, h) = (frame.width(), frame.height());
     if crop.x + crop.width > w || crop.y + crop.height > h || crop.width == 0 || crop.height == 0 {
         return Err(Error::InvalidArgument("crop outside the coded picture"));
     }
     let (hw, hh) = (w / 2, h / 2);
+    if (frame.chroma_width, frame.chroma_height) != (hw, hh) {
+        return Err(Error::InvalidArgument(
+            "chroma planes are not half the luma size (classic layout at a reduced scale)",
+        ));
+    }
     let (s0, s1) = phase_sites(p.phase);
     // full-resolution luma (codes or linear) and chroma planes
     let mut yk = PlaneF::new(w, h);
