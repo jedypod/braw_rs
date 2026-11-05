@@ -5,7 +5,9 @@
 //! ([`container`]), decodes a picture into its coded planes ([`decode_frame`]:
 //! a 12-bit luma plane and two half-size chroma difference planes), rebuilds
 //! full-resolution camera RGB from them ([`reconstruct`]) and provides the
-//! colour transforms needed to display the result ([`color`]).
+//! colour transforms needed to display the result ([`color`]), either in one
+//! pass or one stage at a time (white balance, camera to XYZ or output gamut,
+//! saturation soft clip, transfer function; see [`color::Pipeline`]).
 //!
 //! The format is described in `docs/format.md`.
 //!

@@ -18,8 +18,32 @@ let params = braw_rs::camera::params(camera, frame.header.mode).unwrap();
 let rgb = braw_rs::reconstruct_rgb(&frame, &params, crop)?;   // linear camera RGB, f32
 ```
 
+`color::Pipeline::apply` takes that RGB to display in one pass. To work
+with the image between steps, run the stages one at a time; each returns
+a full image:
+
+```rust
+let pipeline = braw_rs::color::Pipeline::for_camera(
+    camera, 5, kelvin, tint, iso, 0.0, Gamut::Rec709, Transfer::Bt1886,
+).unwrap();
+let wb = pipeline.white_balance(&rgb);          // white-balanced camera RGB
+let xyz = pipeline.to_xyz(&wb);                 // CIE XYZ, D65 white
+let gamut = pipeline.to_gamut(&wb);             // linear Rec.709
+let clipped = pipeline.soft_clip(&gamut);       // saturation soft clip
+let out = pipeline.encode(&clipped);            // exposure + BT.1886
+```
+
+Intermediate images keep the 16-bit scale and black offset of the
+reconstructed RGB; `encode` with `Transfer::Linear` turns any of them
+into scene-linear values. The same stages are free functions in
+`braw_rs::color` (`white_balance`, `transform`, `soft_clip`, `encode`)
+taking explicit gains, matrices (`camera_to_xyz`, `camera_to_gamut`) and
+scales. The staged result equals the one-pass result up to `f32`
+rounding of the intermediate images.
+
 `examples/decode.rs` turns a frame into a 16-bit PPM in Blackmagic Film,
-scene-linear or Rec.709.
+scene-linear or Rec.709, or, with `--stage camera|wb|xyz|gamut|clipped`,
+writes that stage of the colour pipeline scene-linear.
 
 ## What is decoded
 
@@ -40,10 +64,10 @@ scene-linear or Rec.709.
   test output to about 1e-7 for the ratio and lattice methods; the
   luma-guided method uses an exact reciprocal, which leaves about 0.2% of
   chroma samples one code away from the expected output.
-- Colour: white balance (two-illuminant camera model), camera-to-gamut
-  matrices for the cameras in `src/camera_color.rs`, the Blackmagic Wide
-  Gamut, Rec.709, Rec.2020, P3-D65 and XYZ gamuts, generation-5
-  saturation soft clip, and the Blackmagic Film (generation 5), linear,
+- Colour: white balance (two-illuminant camera model), camera-to-XYZ
+  and camera-to-gamut matrices for the cameras in
+  `src/camera_color.rs`, the Blackmagic Wide Gamut, Rec.709, Rec.2020,
+  P3-D65 and XYZ gamuts, generation-5 saturation soft clip, and the Blackmagic Film (generation 5), linear,
   Rec.709 and BT.1886 transfer functions.
 
 Cameras with built-in sensor parameters: URSA Mini Pro 4.6K, Pocket Cinema

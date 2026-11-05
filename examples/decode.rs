@@ -1,11 +1,15 @@
 //! Decode one frame of a clip to a 16-bit PPM.
 //!
-//! `decode <clip.braw> [frame] [out.ppm] [--linear|--film|--709] [--planes out.pgm]`
+//! `decode <clip.braw> [frame] [out.ppm] [--linear|--film|--709] [--planes out.pgm]
+//!  [--stage camera|wb|xyz|gamut|clipped]`
 //!
 //! The default output is Blackmagic Film (generation 5) in the Blackmagic
 //! Wide Gamut; `--linear` writes scene-linear values scaled so that 1.0 maps
 //! to 65535, `--709` writes Rec.709 primaries with the BT.1886 inverse EOTF.
 //! `--planes` writes the coded luma plane instead (no colour processing).
+//! `--stage` stops the colour pipeline early and writes that stage
+//! scene-linear: camera RGB, white-balanced camera RGB, CIE XYZ (D65), the
+//! output gamut before or after the saturation soft clip.
 
 use std::io::Write;
 
@@ -13,7 +17,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "usage: decode <clip.braw> [frame] [out.ppm] [--linear|--film|--709] [--planes out.pgm]"
+            "usage: decode <clip.braw> [frame] [out.ppm] [--linear|--film|--709] [--planes out.pgm] [--stage camera|wb|xyz|gamut|clipped]"
         );
         std::process::exit(2);
     }
@@ -26,6 +30,7 @@ fn main() {
     let mut transfer = braw_rs::color::Transfer::FilmGen5;
     let mut gamut = braw_rs::color::Gamut::BlackmagicWide;
     let mut planes: Option<String> = None;
+    let mut stage: Option<String> = None;
     let mut i = 4;
     while i < args.len() {
         match args[i].as_str() {
@@ -37,6 +42,10 @@ fn main() {
             }
             "--planes" => {
                 planes = args.get(i + 1).cloned();
+                i += 1;
+            }
+            "--stage" => {
+                stage = args.get(i + 1).cloned();
                 i += 1;
             }
             other => {
@@ -131,7 +140,25 @@ fn main() {
         pipeline = pipeline.without_soft_clip();
     }
     let t = std::time::Instant::now();
-    let image = pipeline.apply(&rgb);
+    let image = match stage.as_deref() {
+        None => pipeline.apply(&rgb),
+        Some(name) => {
+            pipeline.transfer = braw_rs::color::Transfer::Linear;
+            let wb = pipeline.white_balance(&rgb);
+            let linear = match name {
+                "camera" => rgb,
+                "wb" => wb,
+                "xyz" => pipeline.to_xyz(&wb),
+                "gamut" => pipeline.to_gamut(&wb),
+                "clipped" => pipeline.soft_clip(&pipeline.to_gamut(&wb)),
+                other => {
+                    eprintln!("unknown stage {other}");
+                    std::process::exit(2);
+                }
+            };
+            pipeline.encode(&linear)
+        }
+    };
     eprintln!("colour processed in {:?}", t.elapsed());
     let mut f = std::io::BufWriter::new(std::fs::File::create(&out).expect("create"));
     write!(f, "P6\n{} {}\n65535\n", image.width, image.height).unwrap();
