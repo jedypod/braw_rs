@@ -480,7 +480,7 @@ pub fn decode_tile(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileOutput {
         bytes_per_mb: side_bytes,
     };
     if h.mode == Mode::Large {
-        deblock::tile_24x12(&mut plane, &side, &ctx.weights, 0, 0, mbw, mbh);
+        deblock::tile_large(&mut plane, &side, &ctx.weights, 24, 0, 0, mbw, mbh);
     } else {
         deblock::tile_16x8(&mut plane, &side, &ctx.weights, 0, 0, mbw, mbh);
     }

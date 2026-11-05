@@ -199,7 +199,8 @@ pub fn frame_16x8(p: &mut Plane<'_>, side: &SideCodes<'_>, w: &Weights, h: &Fram
     }
 }
 
-/// Horizontal-edge weights of a 24x12 macroblock: four 6-sample segments.
+/// Horizontal-edge weights of a large-layout macroblock: four segments,
+/// each a quarter of the macroblock wide.
 #[inline]
 fn h_weights_24(sb: &[u8], w: &Weights) -> [(u8, u8); 4] {
     [
@@ -210,7 +211,7 @@ fn h_weights_24(sb: &[u8], w: &Weights) -> [(u8, u8); 4] {
     ]
 }
 
-/// Vertical-edge weights of a 24x12 macroblock: `[inner top, inner bottom, right top, right bottom]`.
+/// Vertical-edge weights of a large-layout macroblock: `[inner top, inner bottom, right top, right bottom]`.
 #[inline]
 fn v_weights_24(sb: &[u8], w: &Weights) -> [(u8, u8); 4] {
     [
@@ -221,20 +222,41 @@ fn v_weights_24(sb: &[u8], w: &Weights) -> [(u8, u8); 4] {
     ]
 }
 
-fn vedges_24(p: &mut Plane<'_>, e: &[(u8, u8); 4], mbx: usize, mby: usize) {
-    for yy in 0..12 {
-        let y = mby * 12 + yy;
-        let half = (yy >= 6) as usize;
-        p.vedge_at(y, mbx * 24 + 12, e[half]);
-        p.vedge_at(y, mbx * 24 + 24, e[2 + half]);
+/// Vertical edges of one large-layout macroblock `px` samples wide and
+/// `px / 2` high: the inner edge and the right edge, upper and lower half.
+fn vedges_large(p: &mut Plane<'_>, e: &[(u8, u8); 4], px: usize, mbx: usize, mby: usize) {
+    let ph = px / 2;
+    for yy in 0..ph {
+        let y = mby * ph + yy;
+        let half = (yy >= ph / 2) as usize;
+        p.vedge_at(y, mbx * px + px / 2, e[half]);
+        p.vedge_at(y, mbx * px + px, e[2 + half]);
     }
 }
 
-/// Deblock the interior of one 24x12-macroblock tile.
-pub fn tile_24x12(
+fn hedges_large(
     p: &mut Plane<'_>,
     side: &SideCodes<'_>,
     w: &Weights,
+    px: usize,
+    mbx: usize,
+    mby: usize,
+) {
+    let e = h_weights_24(side.at(mbx, mby), w);
+    let seg = px / 4;
+    for (k, we) in e.iter().enumerate() {
+        p.hedge_at(mby * px / 2, mbx * px + seg * k, seg, *we);
+    }
+}
+
+/// Deblock the interior of one tile of the large layout, whose macroblocks
+/// are `px` samples wide (24 at full scale, 16 at half scale) and `px / 2` high.
+#[allow(clippy::too_many_arguments)]
+pub fn tile_large(
+    p: &mut Plane<'_>,
+    side: &SideCodes<'_>,
+    w: &Weights,
+    px: usize,
     mbx0: usize,
     mby0: usize,
     mbw: usize,
@@ -244,12 +266,8 @@ pub fn tile_24x12(
         return;
     }
     for r in 1..mbh {
-        let y = (mby0 + r) * 12;
         for m in 0..mbw {
-            let e = h_weights_24(side.at(mbx0 + m, mby0 + r), w);
-            for (seg, we) in e.iter().enumerate() {
-                p.hedge_at(y, (mbx0 + m) * 24 + 6 * seg, 6, *we);
-            }
+            hedges_large(p, side, w, px, mbx0 + m, mby0 + r);
         }
     }
     if mbh == 2 || mbw == 1 {
@@ -258,25 +276,30 @@ pub fn tile_24x12(
     for r in 1..mbh - 1 {
         for m in 0..mbw - 1 {
             let e = v_weights_24(side.at(mbx0 + m, mby0 + r), w);
-            vedges_24(p, &e, mbx0 + m, mby0 + r);
+            vedges_large(p, &e, px, mbx0 + m, mby0 + r);
         }
     }
 }
 
-/// Deblock the tile boundaries of a 24x12-macroblock picture.
-pub fn frame_24x12(p: &mut Plane<'_>, side: &SideCodes<'_>, w: &Weights, h: &FrameHeader) {
+/// Deblock the tile boundaries of a large-layout picture whose macroblocks
+/// are `px` samples wide.
+pub fn frame_large(
+    p: &mut Plane<'_>,
+    side: &SideCodes<'_>,
+    w: &Weights,
+    h: &FrameHeader,
+    px: usize,
+) {
     let mbx = h.mbs_x() as usize;
     let trows = h.tile_rows as usize;
     let mbr: Vec<usize> = (0..trows)
         .map(|t| h.tile_row_height(t as u32) as usize / 12)
         .collect();
-    for t in 1..trows {
-        let y = t * h.tile_height as usize;
+    let mut r0 = 0;
+    for &rows in &mbr[..trows - 1] {
+        r0 += rows;
         for m in 0..mbx {
-            let e = h_weights_24(side.at(m, y / 12), w);
-            for (seg, we) in e.iter().enumerate() {
-                p.hedge_at(y, m * 24 + 6 * seg, 6, *we);
-            }
+            hedges_large(p, side, w, px, m, r0);
         }
     }
     let mut r0 = 0;
@@ -286,7 +309,7 @@ pub fn frame_24x12(p: &mut Plane<'_>, side: &SideCodes<'_>, w: &Weights, h: &Fra
             let r = r0 + if k == 1 { rows - 1 } else { 0 };
             for m in 0..mbx.saturating_sub(1) {
                 let e = v_weights_24(side.at(m, r), w);
-                vedges_24(p, &e, m, r);
+                vedges_large(p, &e, px, m, r);
             }
         }
         r0 += rows;
@@ -300,7 +323,7 @@ pub fn frame_24x12(p: &mut Plane<'_>, side: &SideCodes<'_>, w: &Weights, h: &Fra
             for rr in 1..rows.saturating_sub(1) {
                 let r = r0 + rr;
                 let e = v_weights_24(side.at(m, r), w);
-                vedges_24(p, &e, m, r);
+                vedges_large(p, &e, px, m, r);
             }
             r0 += rows;
         }
@@ -310,7 +333,7 @@ pub fn frame_24x12(p: &mut Plane<'_>, side: &SideCodes<'_>, w: &Weights, h: &Fra
 /// Deblock all tile boundaries of a decoded picture.
 pub fn frame(p: &mut Plane<'_>, side: &SideCodes<'_>, w: &Weights, h: &FrameHeader) {
     if h.mode == Mode::Large {
-        frame_24x12(p, side, w, h);
+        frame_large(p, side, w, h, 24);
     } else {
         frame_16x8(p, side, w, h);
     }
