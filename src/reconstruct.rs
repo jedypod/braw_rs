@@ -500,49 +500,65 @@ fn upsample_ratio(
 
 /// Per position along an axis of `n` samples, the first lattice neighbour
 /// (index into the half-size plane, unclamped) and the bilinear weights of
-/// it and the next, for samples centred at `c` within their 2x2 cell.
-pub(crate) fn axis(n: usize, c: f64) -> Vec<(isize, f64, f64)> {
+/// it and the next, for samples centred at `c` within their 2x2 cell. The
+/// weights are derived in double precision and stored as `f32` for the
+/// single-precision sums of [`upsample_lattice`].
+pub(crate) fn axis(n: usize, c: f64) -> Vec<(isize, f32, f32)> {
     (0..n)
         .map(|i| {
             let t = (i as f64 - c) / 2.0;
             let k0 = t.floor();
             let fr = t - k0;
-            (k0 as isize, 1.0 - fr, fr)
+            (k0 as isize, (1.0 - fr) as f32, fr as f32)
         })
         .collect()
 }
 
+/// Weights of the four luma samples of a cell at a chroma sample centre
+/// `(cy, cx)`: top-left, top-right, bottom-left, bottom-right. Derived in
+/// double precision, stored as `f32`.
+pub(crate) fn centre_weights(centre: (f64, f64)) -> [f32; 4] {
+    let (cy, cx) = centre;
+    [
+        ((1.0 - cy) * (1.0 - cx)) as f32,
+        ((1.0 - cy) * cx) as f32,
+        (cy * (1.0 - cx)) as f32,
+        (cy * cx) as f32,
+    ]
+}
+
 /// Lattice interpolation of one half-size plane `c` whose samples sit at
-/// `(2i + cy, 2j + cx)` in luma samples. Weights and sums in double
-/// precision.
+/// `(2i + cy, 2j + cx)` in luma samples. The per-sample sums are in single
+/// precision, in this order: the luma weight at a sample centre is
+/// `((s0 * y00 + s1 * y01) + s2 * y10) + s3 * y11` over the cell's samples;
+/// a bilinear value is `a0 * (b0 * v00 + b1 * v01) + a1 * (b0 * v10 + b1 * v11)`;
+/// the output is `yw * bilinear(c) / bilinear(ys)`.
 fn upsample_lattice(yw: &PlaneF, c: &[f32], centre: (f64, f64), out: &mut PlaneF) {
     let (w, h) = (yw.width, yw.height);
     let (hw, hh) = (w / 2, h / 2);
-    let (cy, cx) = centre;
+    let s = centre_weights(centre);
     // luma weight at the chroma sample centres
-    let mut ys = vec![0f64; hw * hh];
+    let mut ys = vec![0f32; hw * hh];
     for_rows(&mut ys, hw, |i, row| {
         for (j, v) in row.iter_mut().enumerate() {
-            *v = (1.0 - cy) * (1.0 - cx) * yw.at(2 * j, 2 * i) as f64
-                + (1.0 - cy) * cx * yw.at(2 * j + 1, 2 * i) as f64
-                + cy * (1.0 - cx) * yw.at(2 * j, 2 * i + 1) as f64
-                + cy * cx * yw.at(2 * j + 1, 2 * i + 1) as f64;
+            *v = ((s[0] * yw.at(2 * j, 2 * i) + s[1] * yw.at(2 * j + 1, 2 * i))
+                + s[2] * yw.at(2 * j, 2 * i + 1))
+                + s[3] * yw.at(2 * j + 1, 2 * i + 1);
         }
     });
-    let cs: Vec<f64> = map(c, |&v| v as f64);
-    let ay = axis(h, cy);
-    let ax = axis(w, cx);
+    let ay = axis(h, centre.0);
+    let ax = axis(w, centre.1);
     let clampi = |k: isize, n: usize| k.clamp(0, n as isize - 1) as usize;
     rows(out, |r, row| {
         let (ky, a0, a1) = ay[r];
         let (y0, y1) = (clampi(ky, hh), clampi(ky + 1, hh));
         for (x, &(kx, b0, b1)) in ax.iter().enumerate() {
             let (x0, x1) = (clampi(kx, hw), clampi(kx + 1, hw));
-            let bil = |a: &[f64]| {
+            let bil = |a: &[f32]| {
                 a0 * (b0 * a[y0 * hw + x0] + b1 * a[y0 * hw + x1])
                     + a1 * (b0 * a[y1 * hw + x0] + b1 * a[y1 * hw + x1])
             };
-            row[x] = (yw.at(x, r) as f64 * bil(&cs) / bil(&ys)) as f32;
+            row[x] = yw.at(x, r) * bil(c) / bil(&ys);
         }
     });
 }

@@ -2,9 +2,7 @@
 // the host's (src/reconstruct.rs and src/color.rs): the same arithmetic in
 // the same order, every product rounded on its own where the host rounds
 // it (`rounded`), divisions corrected to the correctly rounded quotient
-// (`quot`), clamps with the host's semantics (`clamp_host`), and the
-// lattice interpolation in emulated double precision (f64.wgsl), as the
-// host computes it.
+// (`quot`) and clamps with the host's semantics (`clamp_host`).
 //
 // One invocation per output pixel of the crop: it interpolates the colour
 // differences at its pixel with the frame's method, converts luma and
@@ -74,10 +72,9 @@ struct Params {
     sc_target0: f32,
     sc_target1: f32,
     pad0: u32,
-    // Per plane, the four f64 weights of the luma at a chroma sample
-    // centre, as (low, high) word pairs: plane 0 in [0] and [1], plane 1 in
-    // [2] and [3].
-    ys_weights: array<vec4<u32>, 4>,
+    // Per plane, the four weights of the luma samples of a cell at a chroma
+    // sample centre: top-left, top-right, bottom-left, bottom-right.
+    ys_weights: array<vec4<f32>, 2>,
     // 0 camera RGB, 1 white balanced, 2 gamut, 3 XYZ, 4 soft clipped,
     // 5 encoded.
     stage: u32,
@@ -113,12 +110,12 @@ struct Params {
 @group(0) @binding(2) var<storage, read_write> chroma0: array<u32>;
 @group(0) @binding(3) var<storage, read_write> chroma1: array<u32>;
 // Lattice axis tables, per plane: for every row, then every column, the
-// first neighbour index and its two f64 weights (five words); then a word
-// of 0 for `opaque_zero`.
+// first neighbour index and its two weights (three words); then a word of
+// 0 for `opaque_zero`.
 @group(0) @binding(4) var<storage, read_write> tables: array<u32>;
-// Lattice luma weights at the chroma sample centres (f64), per plane, for
-// the band's half-size rows.
-@group(0) @binding(5) var<storage, read_write> ys: array<u32>;
+// Lattice luma weights at the chroma sample centres, per plane, for the
+// band's half-size rows.
+@group(0) @binding(5) var<storage, read_write> ys: array<f32>;
 // Output planes, crop.width x crop.height each.
 @group(0) @binding(6) var<storage, read_write> out_r: array<f32>;
 @group(0) @binding(7) var<storage, read_write> out_g: array<f32>;
@@ -312,19 +309,16 @@ fn ratio(plane: u32, x: i32, r: i32) -> f32 {
     return quot(w * n, d);
 }
 
-// --- lattice interpolation (double precision) ------------------------------
-
-fn ys_weight(plane: u32, k: u32) -> vec2<u32> {
-    let v = params.ys_weights[plane * 2u + k / 2u];
-    if (k & 1u) == 0u {
-        return v.xy;
-    }
-    return v.zw;
-}
+// --- lattice interpolation ---------------------------------------------------
+//
+// Single precision, in the host's order (`upsample_lattice`): the luma
+// weight at a sample centre is ((s0 * y00 + s1 * y01) + s2 * y10) + s3 * y11
+// over the cell's samples, a bilinear value is
+// a0 * (b0 * v00 + b1 * v01) + a1 * (b0 * v10 + b1 * v11), and the result
+// is yw * bilinear(c) / bilinear(ys), every product rounded on its own.
 
 // The luma weight at the centres of the chroma samples of the band's
-// half-size rows: per plane, the four luma samples of the cell weighted by
-// the bilinear weights of the centre, summed in double precision.
+// half-size rows, per plane.
 @compute @workgroup_size(16, 16, 1)
 fn lattice_weights(@builtin(global_invocation_id) id: vec3<u32>) {
     let j = id.x;
@@ -333,34 +327,32 @@ fn lattice_weights(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let i = params.ys_y0 + id.y;
-    let t00 = f64_mul(ys_weight(plane, 0u), f64_from_f32(weight(2u * j, 2u * i)));
-    let t01 = f64_mul(ys_weight(plane, 1u), f64_from_f32(weight(2u * j + 1u, 2u * i)));
-    let t10 = f64_mul(ys_weight(plane, 2u), f64_from_f32(weight(2u * j, 2u * i + 1u)));
-    let t11 = f64_mul(ys_weight(plane, 3u), f64_from_f32(weight(2u * j + 1u, 2u * i + 1u)));
-    let v = f64_add(f64_add(f64_add(t00, t01), t10), t11);
-    let o = 2u * ((plane * params.ys_rows + id.y) * params.chroma_w + j);
-    ys[o] = v.x;
-    ys[o + 1u] = v.y;
+    let s = params.ys_weights[plane];
+    let t00 = rounded(s.x * weight(2u * j, 2u * i));
+    let t01 = rounded(s.y * weight(2u * j + 1u, 2u * i));
+    let t10 = rounded(s.z * weight(2u * j, 2u * i + 1u));
+    let t11 = rounded(s.w * weight(2u * j + 1u, 2u * i + 1u));
+    let v = rounded(rounded(t00 + t01) + t10) + t11;
+    ys[(plane * params.ys_rows + id.y) * params.chroma_w + j] = v;
 }
 
 struct Axis {
     k: i32,
-    w0: vec2<u32>,
-    w1: vec2<u32>,
+    w0: f32,
+    w1: f32,
 }
 
 fn axis(at: u32) -> Axis {
-    let o = 5u * at;
+    let o = 3u * at;
     return Axis(
         bitcast<i32>(tables[o]),
-        vec2<u32>(tables[o + 1u], tables[o + 2u]),
-        vec2<u32>(tables[o + 3u], tables[o + 4u]),
+        bitcast<f32>(tables[o + 1u]),
+        bitcast<f32>(tables[o + 2u]),
     );
 }
 
-fn ys_at(plane: u32, k: u32, m: u32) -> vec2<u32> {
-    let o = 2u * ((plane * params.ys_rows + (m - params.ys_y0)) * params.chroma_w + k);
-    return vec2<u32>(ys[o], ys[o + 1u]);
+fn ys_at(plane: u32, k: u32, m: u32) -> f32 {
+    return ys[(plane * params.ys_rows + (m - params.ys_y0)) * params.chroma_w + k];
 }
 
 fn clamp_index(k: i32, n: u32) -> u32 {
@@ -368,10 +360,10 @@ fn clamp_index(k: i32, n: u32) -> u32 {
 }
 
 // a0 * (b0 * v00 + b1 * v01) + a1 * (b0 * v10 + b1 * v11).
-fn bilinear(ay: Axis, ax: Axis, v00: vec2<u32>, v01: vec2<u32>, v10: vec2<u32>, v11: vec2<u32>) -> vec2<u32> {
-    let top = f64_add(f64_mul(ax.w0, v00), f64_mul(ax.w1, v01));
-    let bottom = f64_add(f64_mul(ax.w0, v10), f64_mul(ax.w1, v11));
-    return f64_add(f64_mul(ay.w0, top), f64_mul(ay.w1, bottom));
+fn bilinear(ay: Axis, ax: Axis, v00: f32, v01: f32, v10: f32, v11: f32) -> f32 {
+    let top = rounded(rounded(ax.w0 * v00) + rounded(ax.w1 * v01));
+    let bottom = rounded(rounded(ax.w0 * v10) + rounded(ax.w1 * v11));
+    return rounded(rounded(ay.w0 * top) + rounded(ay.w1 * bottom));
 }
 
 fn lattice(plane: u32, x: u32, r: u32) -> f32 {
@@ -383,14 +375,12 @@ fn lattice(plane: u32, x: u32, r: u32) -> f32 {
     let x0 = clamp_index(ax.k, params.chroma_w);
     let x1 = clamp_index(ax.k + 1, params.chroma_w);
     let cs = bilinear(ay, ax,
-        f64_from_f32(chroma_value(plane, x0, y0)), f64_from_f32(chroma_value(plane, x1, y0)),
-        f64_from_f32(chroma_value(plane, x0, y1)), f64_from_f32(chroma_value(plane, x1, y1)));
+        chroma_value(plane, x0, y0), chroma_value(plane, x1, y0),
+        chroma_value(plane, x0, y1), chroma_value(plane, x1, y1));
     let yw = bilinear(ay, ax,
         ys_at(plane, x0, y0), ys_at(plane, x1, y0), ys_at(plane, x0, y1), ys_at(plane, x1, y1));
-    return f64_to_f32(f64_div(f64_mul(f64_from_f32(weight(x, r)), cs), yw));
+    return quot(rounded(weight(x, r) * cs), yw);
 }
-
-// --- conversion to RGB ----------------------------------------------------
 
 fn convert(y: f32, u_in: f32, v_in: f32) -> vec3<f32> {
     var u = u_in;

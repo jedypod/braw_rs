@@ -15,10 +15,10 @@ use crate::scale::Scale;
 /// Invocations per side of a workgroup.
 const GROUP_SIDE: u32 = 16;
 /// 32-bit words of the parameter block of one band.
-const PARAMS_WORDS: usize = 100;
+const PARAMS_WORDS: usize = 92;
 /// Words of one entry of a lattice axis table: the first neighbour and
-/// two f64 weights.
-const AXIS_WORDS: usize = 5;
+/// two `f32` weights.
+const AXIS_WORDS: usize = 3;
 
 /// Rows of the luma plane a band of output rows reads beyond each of its
 /// edges (inside the picture). The luma-guided and colour-ratio
@@ -257,7 +257,6 @@ fn shader_source() -> String {
         source += &format!("const {name}: f32 = {};\n", f32_constant(v));
     }
     source += include_str!("arith.wgsl");
-    source += include_str!("f64.wgsl");
     source += include_str!("develop.wgsl");
     source
 }
@@ -630,8 +629,8 @@ pub struct DevelopFootprint {
     /// shader needs whatever the method. Uploaded.
     pub tables: BufferRequest,
     /// The lattice interpolation's luma weights for the half-size rows of
-    /// one band, in double precision (a word for methods without it):
-    /// written and read by each band, dead after the last.
+    /// one band, `f32` (a word for methods without it): written and read
+    /// by each band, dead after the last.
     pub ys: BufferRequest,
     /// The output R plane, [`rgb_plane_bytes`].
     pub red: BufferRequest,
@@ -665,8 +664,8 @@ impl DevelopFootprint {
 /// the axis tables.
 struct Lattice {
     centres: [(f64, f64); 2],
-    rows: [Vec<(isize, f64, f64)>; 2],
-    cols: [Vec<(isize, f64, f64)>; 2],
+    rows: [Vec<(isize, f32, f32)>; 2],
+    cols: [Vec<(isize, f32, f32)>; 2],
 }
 
 impl Lattice {
@@ -699,14 +698,7 @@ impl Lattice {
         let mut out = Vec::new();
         for p in 0..2 {
             for &(k, w0, w1) in self.rows[p].iter().chain(&self.cols[p]) {
-                let (a, b) = (w0.to_bits(), w1.to_bits());
-                out.extend([
-                    k as i32 as u32,
-                    a as u32,
-                    (a >> 32) as u32,
-                    b as u32,
-                    (b >> 32) as u32,
-                ]);
+                out.extend([k as i32 as u32, w0.to_bits(), w1.to_bits()]);
             }
         }
         out
@@ -714,15 +706,8 @@ impl Lattice {
 
     /// The weights of the four luma samples of a cell at the chroma sample
     /// centre, per plane, as the host forms them.
-    fn ys_weights(&self) -> [[f64; 4]; 2] {
-        self.centres.map(|(cy, cx)| {
-            [
-                (1.0 - cy) * (1.0 - cx),
-                (1.0 - cy) * cx,
-                cy * (1.0 - cx),
-                cy * cx,
-            ]
-        })
+    fn ys_weights(&self) -> [[f32; 4]; 2] {
+        self.centres.map(reconstruct::centre_weights)
     }
 }
 
@@ -794,7 +779,7 @@ pub fn develop_footprint(
         let rows = max_ys_rows(&l, shape, crop, &bands);
         (
             (2 * (w + h) * AXIS_WORDS * 4) as u64,
-            (2 * rows * shape.sizes.chroma.0 * 8) as u64,
+            (2 * rows * shape.sizes.chroma.0 * 4) as u64,
         )
     } else {
         (0, 4)
@@ -843,7 +828,7 @@ pub fn default_band_rows(
     }
     // Two half-size rows of both planes per pair of output rows, and a
     // few rows of halo.
-    let row = (2 * shape.sizes.chroma.0 * 8) as u64;
+    let row = (2 * shape.sizes.chroma.0 * 4) as u64;
     let rows = (2 * (limit / row.max(1)) as usize).saturating_sub(6);
     let mut rows = if rows >= 16 {
         rows / 16 * 16
@@ -1133,10 +1118,7 @@ impl Constants {
             0,
         ];
         let ys_weights = lattice.as_ref().map_or([[0.0; 4]; 2], |l| l.ys_weights());
-        for v in ys_weights.iter().flatten() {
-            let b = v.to_bits();
-            words.extend([b as u32, (b >> 32) as u32]);
-        }
+        words.extend(ys_weights.iter().flatten().map(|v| v.to_bits()));
         let c = colour.copied().unwrap_or(color::PipelineF32 {
             gains: [1.0; 3],
             black: 0.0,
@@ -1226,15 +1208,16 @@ mod tests {
         let s = shape(320, 96, Mode::FourColor);
         let p = lattice_params();
         let limits = wgpu::Limits::default();
-        let stride = 400u64.next_multiple_of(u64::from(limits.min_uniform_buffer_offset_alignment));
+        let stride = ((PARAMS_WORDS * 4) as u64)
+            .next_multiple_of(u64::from(limits.min_uniform_buffer_offset_alignment));
         let crop = s.rect();
         for (rows, bands) in [(1usize, 96u64), (16, 6), (40, 3), (96, 1)] {
             let f = develop_footprint(&s, &p, crop, rows, &limits);
             assert_eq!(f.params.bytes, bands * stride, "{rows}");
             assert_eq!(f.red.bytes, 320 * 96 * 4);
-            assert_eq!(f.tables.bytes, (2 * (320 + 96) * 5 * 4 + 4) as u64);
-            // half the band's rows and a halo, both planes, 8 bytes each
-            let ys_rows = f.ys.bytes / (2 * 160 * 8);
+            assert_eq!(f.tables.bytes, (2 * (320 + 96) * AXIS_WORDS * 4 + 4) as u64);
+            // half the band's rows and a halo, both planes, 4 bytes each
+            let ys_rows = f.ys.bytes / (2 * 160 * 4);
             assert!(
                 ys_rows as usize >= rows / 2 && ys_rows as usize <= rows / 2 + 3,
                 "{rows}: {ys_rows}"
