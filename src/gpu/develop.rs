@@ -523,8 +523,8 @@ pub struct DevelopFootprint {
     /// as wgpu tracks usage per buffer it must not share a buffer with the
     /// storage bindings.
     pub params: BufferRequest,
-    /// The lattice interpolation's axis tables (a word for methods without
-    /// it). Uploaded.
+    /// The lattice interpolation's axis tables, then a word of 0 the
+    /// shader needs whatever the method. Uploaded.
     pub tables: BufferRequest,
     /// The lattice interpolation's luma weights for the half-size rows of
     /// one band, in double precision (a word for methods without it):
@@ -694,7 +694,7 @@ pub fn develop_footprint(
             (2 * rows * shape.sizes.chroma.0 * 8) as u64,
         )
     } else {
-        (4, 4)
+        (0, 4)
     };
     let request = |label, bytes: u64, usage| BufferRequest {
         label,
@@ -708,7 +708,8 @@ pub fn develop_footprint(
             bands.count as u64 * bands.stride,
             U::UNIFORM | U::COPY_DST,
         ),
-        tables: request("braw lattice tables", tables, U::STORAGE | U::COPY_DST),
+        // and a word of 0 the shader reads as an opaque zero
+        tables: request("braw lattice tables", tables + 4, U::STORAGE | U::COPY_DST),
         ys: request("braw lattice weights", ys, U::STORAGE),
         red: request("braw red", plane, U::STORAGE),
         green: request("braw green", plane, U::STORAGE),
@@ -882,7 +883,11 @@ impl GpuPipelines {
             encoder,
             &[
                 Upload::new(&params_b, &[Part::Bytes(&blocks)]),
-                Upload::new(&tables_b, &[Part::Bytes(&tables)]),
+                // Zero-filled to the request: the opaque zero at the end.
+                Upload {
+                    size: footprint.tables.bytes,
+                    ..Upload::new(&tables_b, &[Part::Bytes(&tables)])
+                },
             ],
         );
         // Each band binds its own block through a dynamic offset.
@@ -998,7 +1003,6 @@ impl Constants {
             p.chroma_floor as i32 as u32,
             p.chroma_offset as i32 as u32,
             p.chroma_floor as i32 as u32,
-            // `zero`: must be 0, the shader XORs it into values
             0,
             f(p.ycc.0),
             f(p.ycc.1),
@@ -1125,7 +1129,7 @@ mod tests {
             let f = develop_footprint(&s, &p, crop, rows, &limits);
             assert_eq!(f.params.bytes, bands * stride, "{rows}");
             assert_eq!(f.red.bytes, 320 * 96 * 4);
-            assert_eq!(f.tables.bytes, (2 * (320 + 96) * 5 * 4) as u64);
+            assert_eq!(f.tables.bytes, (2 * (320 + 96) * 5 * 4 + 4) as u64);
             // half the band's rows and a halo, both planes, 8 bytes each
             let ys_rows = f.ys.bytes / (2 * 160 * 8);
             assert!(

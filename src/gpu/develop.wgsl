@@ -44,8 +44,7 @@ struct Params {
     guided_thr: i32,
     ratio_off: i32,
     ratio_floor: i32,
-    // Always 0; see `rounded`.
-    zero: u32,
+    pad3: u32,
     ycc_a: f32,
     ycc_b: f32,
     code_max: f32,
@@ -114,7 +113,8 @@ struct Params {
 @group(0) @binding(2) var<storage, read_write> chroma0: array<u32>;
 @group(0) @binding(3) var<storage, read_write> chroma1: array<u32>;
 // Lattice axis tables, per plane: for every row, then every column, the
-// first neighbour index and its two f64 weights (five words).
+// first neighbour index and its two f64 weights (five words); then a word
+// of 0 for `opaque_zero`.
 @group(0) @binding(4) var<storage, read_write> tables: array<u32>;
 // Lattice luma weights at the chroma sample centres (f64), per plane, for
 // the band's half-size rows.
@@ -124,9 +124,10 @@ struct Params {
 @group(0) @binding(7) var<storage, read_write> out_g: array<f32>;
 @group(0) @binding(8) var<storage, read_write> out_b: array<f32>;
 
-// The arithmetic helpers (arith.wgsl) read their opaque zero here.
+// The arithmetic helpers (arith.wgsl) read their opaque zero here: the
+// last word of the tables, which the host leaves 0.
 fn opaque_zero() -> u32 {
-    return params.zero;
+    return tables[arrayLength(&tables) - 1u];
 }
 
 // --- plane access ----------------------------------------------------------

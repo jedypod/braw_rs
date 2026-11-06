@@ -1,6 +1,9 @@
 // Single-precision arithmetic with the host's rounding, for shaders that
 // must repeat the host's results bit for bit. The including shader defines
-// `opaque_zero()`, returning a 0 the compiler cannot see through.
+// `opaque_zero()`, returning a 0 the compiler cannot see through: a word
+// of a storage buffer. A zero from a uniform block is not enough: a
+// driver was seen fusing a product with the following addition through
+// an XOR with one.
 
 // `x` unchanged, but opaque to the compiler: XOR with a zero it cannot
 // see keeps a product from being fused with the following addition, which
