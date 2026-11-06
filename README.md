@@ -112,10 +112,12 @@ cameras decode to coded planes; reconstruction needs a
 
 ## Status and limits
 
-- Tiles decode in parallel on rayon (feature `parallel`, on by default).
-  In release mode on a desktop CPU a 4.6K frame decodes in about 65 ms,
-  reconstructs in 125 ms and colour-processes in 35 ms; a 6K frame takes
-  about 130, 650 and 125 ms.
+- Tiles decode, and reconstruction and colour processing run, in
+  parallel on rayon (feature `parallel`, on by default). In release mode
+  on a 32-thread desktop CPU a 4.6K frame decodes in about 65 ms,
+  reconstructs in 85 ms and colour-processes in 35 ms; a 6K frame takes
+  about 130, 180 and 125 ms. A 12K frame (12288x8040) reconstructs in
+  about 760 ms.
 - Anamorphic clips are returned at the coded aspect; no desqueeze is
   applied.
 - Reconstruction at reduced scales is approximate. Banded, four-colour
