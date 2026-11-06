@@ -568,8 +568,8 @@ mod tests {
         Some(pollster::block_on(adapter.request_device(&Default::default())).expect("device"))
     }
 
-    /// Run a test kernel `body` (WGSL, after the arithmetic and f64
-    /// libraries) over `n` invocations reading `input` words and writing
+    /// Run a test kernel `body` (WGSL, after the arithmetic helpers) over
+    /// `n` invocations reading `input` words and writing
     /// `out_words` words per invocation. The kernel defines
     /// `opaque_zero()`.
     fn run_kernel(
@@ -580,11 +580,7 @@ mod tests {
         n: u32,
         out_words: u32,
     ) -> Vec<u32> {
-        let source = format!(
-            "{}\n{}\n{body}",
-            include_str!("gpu/arith.wgsl"),
-            include_str!("gpu/f64.wgsl")
-        );
+        let source = format!("{}\n{body}", include_str!("gpu/arith.wgsl"));
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: None,
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -644,123 +640,9 @@ mod tests {
             self.0 ^= self.0 << 17;
             self.0
         }
-        /// A value of the kind the passes see: zeros, small integers,
-        /// products of weights, and both signs over a wide exponent range.
-        fn value(&mut self) -> f64 {
-            let r = self.next();
-            let mag = match r % 8 {
-                0 => 0.0,
-                1 => (r >> 8) as f64 % 4096.0,
-                2 => f64::from_bits((r >> 12) | (1023u64 << 52)) - 1.0,
-                3 => f32::from_bits(((r >> 8) as u32 & ((1 << 23) - 1)) | (127 << 23)) as f64,
-                _ => {
-                    let e = 1023 - 40 + (r >> 3) % 80;
-                    f64::from_bits((self.next() >> 12) | (e << 52))
-                }
-            };
-            if r & (1 << 40) != 0 { -mag } else { mag }
-        }
     }
 
-    fn words(v: f64) -> [u32; 2] {
-        let b = v.to_bits();
-        [b as u32, (b >> 32) as u32]
-    }
-
-    fn join(lo: u32, hi: u32) -> u64 {
-        u64::from(lo) | u64::from(hi) << 32
-    }
-
-    /// Every emulated operation gives the host's bits on operands like the
-    /// passes', including cancellations, exact zeros and ties.
-    #[test]
-    fn f64_operations_match_the_host() {
-        let Some((device, queue)) = device() else {
-            return;
-        };
-        let mut rng = Rng(11_400_714_819_323_198_485);
-        let n = 1 << 16;
-        let mut input = Vec::new();
-        let mut pairs = Vec::new();
-        for i in 0..n {
-            let a = rng.value();
-            let mut b = rng.value();
-            match i % 7 {
-                // exact and near cancellation
-                0 => b = -a,
-                1 => b = -(a * (1.0 + f64::EPSILON)),
-                // nearby magnitudes
-                2 => b = a * 0.75,
-                _ => {}
-            }
-            if b == 0.0 && i % 3 == 0 {
-                b = 1.5;
-            }
-            input.extend(words(a));
-            input.extend(words(b));
-            pairs.push((a, b));
-        }
-        let body = r"
-@group(0) @binding(0) var<storage, read_write> inp: array<u32>;
-@group(0) @binding(1) var<storage, read_write> outp: array<u32>;
-fn opaque_zero() -> u32 { return 0u; }
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let i = id.x;
-    if 4u * i >= arrayLength(&inp) { return; }
-    let a = vec2<u32>(inp[4u * i], inp[4u * i + 1u]);
-    let b = vec2<u32>(inp[4u * i + 2u], inp[4u * i + 3u]);
-    let s = f64_add(a, b);
-    let p = f64_mul(a, b);
-    var q = vec2<u32>(0u, 0u);
-    if (b.y & 2147483647u) != 0u { q = f64_div(a, b); }
-    let f = f64_to_f32(a);
-    let g = f64_from_f32(bitcast<f32>(a.y ^ a.x));
-    let o = 9u * i;
-    outp[o] = s.x; outp[o + 1u] = s.y;
-    outp[o + 2u] = p.x; outp[o + 3u] = p.y;
-    outp[o + 4u] = q.x; outp[o + 5u] = q.y;
-    outp[o + 6u] = bitcast<u32>(f);
-    outp[o + 7u] = g.x; outp[o + 8u] = g.y;
-}
-";
-        let out = run_kernel(&device, &queue, body, &input, n, 9);
-        let mut bad = Vec::new();
-        for (i, &(a, b)) in pairs.iter().enumerate() {
-            let o = &out[9 * i..9 * i + 9];
-            let f = f32::from_bits(words(a)[1] ^ words(a)[0]);
-            let checks = [
-                ("add", join(o[0], o[1]), (a + b).to_bits()),
-                ("mul", join(o[2], o[3]), (a * b).to_bits()),
-                (
-                    "div",
-                    join(o[4], o[5]),
-                    if b == 0.0 { 0 } else { (a / b).to_bits() },
-                ),
-                ("to_f32", u64::from(o[6]), u64::from((a as f32).to_bits())),
-            ];
-            for (what, got, want) in checks {
-                if got != want {
-                    bad.push(format!("{what} {a:e} {b:e}: {got:x} != {want:x}"));
-                }
-            }
-            // subnormal f32 inputs count as zero
-            if f.is_normal() || f == 0.0 {
-                let want = (f as f64).to_bits();
-                if join(o[7], o[8]) != want {
-                    bad.push(format!("from_f32 {f:e}"));
-                }
-            }
-        }
-        assert!(
-            bad.is_empty(),
-            "{} mismatches: {:?}",
-            bad.len(),
-            &bad[..bad.len().min(10)]
-        );
-    }
-
-    /// The emulated division gives the host's quotient on operands of
+    /// The corrected division gives the host's quotient on operands of
     /// every magnitude ratio, both signs and exact quotients.
     #[test]
     fn division_is_correctly_rounded() {
