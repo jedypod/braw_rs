@@ -93,3 +93,91 @@ impl Camera {
         Pipeline::from_settings(&self.camera_type, settings, soft_clip)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color::{Gamut, Transfer};
+    use crate::reconstruct::ChromaMethod;
+
+    #[test]
+    fn lookups_match_the_string_keyed_functions() {
+        let name = "Blackmagic URSA Mini Pro 4.6K";
+        let cam = Camera::new(name);
+        assert_eq!(cam.camera_type(), name);
+        assert!(cam.sensor().is_some());
+        assert_eq!(
+            cam.params(Mode::Classic),
+            camera::params(name, Mode::Classic)
+        );
+        assert!(cam.calibration(5).is_some());
+        let unknown = Camera::new("no such camera");
+        assert!(unknown.sensor().is_none() && unknown.params(Mode::Banded).is_none());
+        assert!(unknown.soft_clip_enabled(Mode::Banded));
+        assert!(
+            unknown
+                .pipeline(Mode::Banded, &PipelineSettings::default())
+                .is_none()
+        );
+        assert_eq!(
+            Camera::from_metadata(&ClipMetadata::default()).camera_type(),
+            ""
+        );
+    }
+
+    #[test]
+    fn pipeline_applies_the_soft_clip_rule() {
+        let name = "Blackmagic URSA Cine 12K LF";
+        let cam = Camera::new(name);
+        let lattice = cam.params(Mode::FourColor).unwrap().method;
+        assert_eq!(lattice, ChromaMethod::Lattice);
+        assert!(!cam.soft_clip_enabled(Mode::FourColor));
+        assert!(cam.soft_clip_enabled(Mode::Large));
+        let s = PipelineSettings {
+            kelvin: 4300,
+            tint: 7.0,
+            exposure: 0.5,
+            gamut: Gamut::Rec2020,
+            transfer: Transfer::Linear,
+            ..PipelineSettings::default()
+        };
+        let p = cam.pipeline(Mode::FourColor, &s).unwrap();
+        assert!(p.soft_clip.is_none());
+        assert!(cam.pipeline(Mode::Large, &s).unwrap().soft_clip.is_some());
+        let forced = PipelineSettings {
+            soft_clip: Some(true),
+            ..s
+        };
+        assert!(
+            cam.pipeline(Mode::FourColor, &forced)
+                .unwrap()
+                .soft_clip
+                .is_some()
+        );
+        // the same pipeline as the positional constructor
+        let q = Pipeline::for_camera(
+            name,
+            5,
+            4300,
+            7.0,
+            800,
+            0.5,
+            Gamut::Rec2020,
+            Transfer::Linear,
+        )
+        .unwrap()
+        .without_soft_clip();
+        assert_eq!(
+            (p.gains, p.black, p.matrix, p.scale),
+            (q.gains, q.black, q.matrix, q.scale)
+        );
+        // no soft clip before generation 5, even when asked for
+        let gen4 = PipelineSettings {
+            generation: 4,
+            ..forced
+        };
+        if let Some(p4) = cam.pipeline(Mode::Large, &gen4) {
+            assert!(p4.soft_clip.is_none());
+        }
+    }
+}
