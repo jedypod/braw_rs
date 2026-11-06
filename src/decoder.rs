@@ -90,6 +90,17 @@ impl Frame {
         }
     }
 
+    /// The whole decoded picture as a rectangle, for reconstructing all of
+    /// it (see [`crate::ClipMetadata::crop_rect`] for the recorded area).
+    pub fn rect(&self) -> crate::reconstruct::Rect {
+        crate::reconstruct::Rect {
+            x: 0,
+            y: 0,
+            width: self.luma_width,
+            height: self.luma_height,
+        }
+    }
+
     /// Width of the luma plane.
     pub fn width(&self) -> usize {
         self.luma_width

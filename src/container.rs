@@ -29,9 +29,12 @@
 use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
+use crate::header::Mode;
+use crate::reconstruct::Rect;
+use crate::scale::Scale;
 
 // ---------------------------------------------------------------------------
 // Byte helpers
@@ -336,6 +339,24 @@ impl ClipMetadata {
     /// Width and height of the recorded area, in pixels (`crop_size`).
     pub fn crop_size(&self) -> Option<[f32; 2]> {
         self.point("crop_size")
+    }
+
+    /// The recorded area as a rectangle of a picture of codec mode `mode`
+    /// decoded at `scale`, ready for [`crate::reconstruct::reconstruct`]:
+    /// [`ClipMetadata::crop_origin`] (zero when absent) and
+    /// [`ClipMetadata::crop_size`] through [`Scale::apply`]. `None` when the
+    /// clip has no `crop_size`; [`crate::Frame::rect`] is then the whole
+    /// picture.
+    pub fn crop_rect(&self, mode: Mode, scale: Scale) -> Option<Rect> {
+        let at = |v: f32| scale.apply(mode, v as u32) as usize;
+        let [w, h] = self.crop_size()?;
+        let [x, y] = self.crop_origin().unwrap_or([0.0; 2]);
+        Some(Rect {
+            x: at(x),
+            y: at(y),
+            width: at(w),
+            height: at(h),
+        })
     }
 
     /// Anamorphic squeeze the clip was recorded with (`anamorphic`, e.g. `"2x"`),
@@ -700,10 +721,27 @@ fn sample_table(trak: &[u8], file_len: u64) -> Result<SampleTable> {
 // Clip
 // ---------------------------------------------------------------------------
 
+/// Read the sample at `location`, an `(offset, size)` pair from
+/// [`Clip::sample_location`], from any reader of the clip's bytes. With one
+/// reader per thread this reads frames in parallel (see
+/// [`Clip::read_frame`]). A sample that runs past the end of the data is
+/// an I/O error.
+pub fn read_sample<R: Read + Seek + ?Sized>(
+    reader: &mut R,
+    location: (u64, usize),
+) -> Result<Vec<u8>> {
+    let (offset, size) = location;
+    reader.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; size];
+    reader.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
 /// An open `.braw` clip: the video track's sample table, the clip metadata
 /// and the byte source the samples are read from.
 pub struct Clip {
     reader: Box<dyn ReadSeek>,
+    path: Option<PathBuf>,
     len: u64,
     fourcc: [u8; 4],
     table: SampleTable,
@@ -725,8 +763,17 @@ impl fmt::Debug for Clip {
 impl Clip {
     /// Opens the clip at `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Clip> {
+        let path = path.as_ref();
         let file = File::open(path)?;
-        Clip::from_reader(BufReader::new(file))
+        let mut clip = Clip::from_reader(BufReader::new(file))?;
+        clip.path = Some(path.to_path_buf());
+        Ok(clip)
+    }
+
+    /// The path the clip was opened from, if it was opened with
+    /// [`Clip::open`] (not from a reader).
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     /// Reads the clip structure from any seekable byte source.
@@ -819,6 +866,7 @@ impl Clip {
 
         Ok(Clip {
             reader,
+            path: None,
             len,
             fourcc,
             table,
@@ -862,7 +910,8 @@ impl Clip {
         &self.metadata
     }
 
-    /// File offset and size of sample `index`.
+    /// File offset and size of sample `index`, for reading it with
+    /// [`read_sample`] from another reader of the same file.
     pub fn sample_location(&self, index: usize) -> Option<(u64, usize)> {
         self.table.samples.get(index).copied()
     }
@@ -884,12 +933,38 @@ impl Clip {
 
     /// Reads the whole sample of frame `index` (the `bmdf` atom followed by
     /// the coded picture).
+    ///
+    /// This reads through the clip's own reader and so needs `&mut self`.
+    /// To read frames from several threads, take the sample locations from
+    /// the `Clip` ([`Clip::sample_location`]) and give each thread its own
+    /// reader of the file, reading by position with [`read_sample`]:
+    ///
+    /// ```no_run
+    /// # fn f() -> braw_rs::Result<()> {
+    /// use braw_rs::container::read_sample;
+    /// let clip = braw_rs::Clip::open("clip.braw")?;
+    /// let path = clip.path().unwrap();
+    /// let locations: Vec<(u64, usize)> =
+    ///     (0..clip.frame_count()).filter_map(|i| clip.sample_location(i)).collect();
+    /// std::thread::scope(|s| {
+    ///     for t in 0..4 {
+    ///         let locations = &locations;
+    ///         s.spawn(move || -> braw_rs::Result<()> {
+    ///             let mut file = std::fs::File::open(path)?;
+    ///             for &location in locations.iter().skip(t).step_by(4) {
+    ///                 let frame = braw_rs::decode_frame(&read_sample(&mut file, location)?)?;
+    ///                 # let _ = frame;
+    ///             }
+    ///             Ok(())
+    ///         });
+    ///     }
+    /// });
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn read_frame(&mut self, index: usize) -> Result<Vec<u8>> {
-        let (offset, size) = self.checked_location(index)?;
-        self.reader.seek(SeekFrom::Start(offset))?;
-        let mut buf = vec![0u8; size];
-        self.reader.read_exact(&mut buf)?;
-        Ok(buf)
+        let location = self.checked_location(index)?;
+        read_sample(&mut self.reader, location)
     }
 
     /// Reads and parses only the `bmdf` prefix of frame `index`. Returns
