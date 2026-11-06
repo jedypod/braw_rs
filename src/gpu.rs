@@ -43,8 +43,10 @@
 
 use std::fmt;
 
+mod decode;
 mod develop;
 
+pub use decode::{DecodeBuffers, DecodeFootprint, GpuDecoder, GpuFrame, decode_footprint};
 pub use develop::{
     DEVELOP_INPUT_HALO, DevelopBuffers, DevelopFootprint, FrameShape, GpuDeveloper, GpuRgb, Stage,
     chroma_bytes, default_band_rows, develop_footprint, luma_bytes, rgb_plane_bytes,
@@ -148,6 +150,7 @@ impl From<Error> for GpuError {
 /// rather than compiling again.
 #[derive(Debug, Clone)]
 pub struct GpuPipelines {
+    decode: decode::Pipelines,
     develop: develop::Pipelines,
 }
 
@@ -155,6 +158,7 @@ impl GpuPipelines {
     /// Compile the pipelines for `device`.
     pub fn new(device: &wgpu::Device) -> Self {
         GpuPipelines {
+            decode: decode::Pipelines::new(device),
             develop: develop::Pipelines::new(device),
         }
     }
@@ -724,6 +728,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     fn gpu_types_can_be_shared_between_threads() {
         fn check<T: Send + Sync>() {}
         check::<GpuPipelines>();
+        check::<GpuDecoder>();
         check::<GpuDeveloper>();
     }
 }

@@ -391,6 +391,70 @@ impl GpuDeveloper {
         self.band_rows = rows;
     }
 
+    /// Reconstruct the rectangle `crop` of a frame decoded on the GPU
+    /// ([`super::GpuDecoder`]) and run the colour stages up to `stage`,
+    /// into three new planes, without the planes leaving the GPU. The work
+    /// is submitted to `queue` after the decode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn develop(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &super::GpuFrame,
+        params: &CameraParams,
+        crop: Rect,
+        pipeline: Option<&Pipeline>,
+        stage: Stage,
+    ) -> Result<GpuRgb, GpuError> {
+        let planes = new_planes(device, crop)?;
+        let shape = frame.shape;
+        let limits = device.limits();
+        let band_rows = self
+            .band_rows
+            .unwrap_or_else(|| default_band_rows(&shape, params, crop, &limits));
+        let f = develop_footprint(&shape, params, crop, band_rows, &limits);
+        check_scratch(device, &shape, &f)?;
+        let [c0, c1] = &frame.chroma;
+        let buffers = DevelopBuffers {
+            params: self
+                .params
+                .get(device, f.params.bytes)
+                .as_entire_buffer_binding(),
+            tables: self
+                .tables
+                .get(device, f.tables.bytes)
+                .as_entire_buffer_binding(),
+            luma: frame.luma.as_entire_buffer_binding(),
+            chroma0: c0.as_entire_buffer_binding(),
+            chroma1: c1.as_entire_buffer_binding(),
+            ys: self.ys.get(device, f.ys.bytes).as_entire_buffer_binding(),
+            red: planes[0].as_entire_buffer_binding(),
+            green: planes[1].as_entire_buffer_binding(),
+            blue: planes[2].as_entire_buffer_binding(),
+        };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("braw develop"),
+        });
+        let black = self.pipelines.record_develop(
+            device,
+            &mut encoder,
+            &shape,
+            params,
+            crop,
+            pipeline,
+            stage,
+            band_rows,
+            &buffers,
+        )?;
+        queue.submit([encoder.finish()]);
+        Ok(GpuRgb {
+            width: crop.width,
+            height: crop.height,
+            planes,
+            black,
+        })
+    }
+
     /// Upload a host [`Frame`]'s planes, reconstruct the rectangle `crop`
     /// with the parameters `params` and run the colour stages of
     /// `pipeline` up to `stage`, into three new planes. `pipeline` may be
@@ -406,14 +470,7 @@ impl GpuDeveloper {
         pipeline: Option<&Pipeline>,
         stage: Stage,
     ) -> Result<GpuRgb, GpuError> {
-        let planes = ["braw red", "braw green", "braw blue"].map(|label| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: rgb_plane_bytes(crop),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            })
-        });
+        let planes = new_planes(device, crop)?;
         let [r, g, b] = &planes;
         let black = self.develop_frame_into(
             device,
@@ -455,6 +512,7 @@ impl GpuDeveloper {
             .band_rows
             .unwrap_or_else(|| default_band_rows(&shape, params, crop, &limits));
         let f = develop_footprint(&shape, params, crop, band_rows, &limits);
+        check_scratch(device, &shape, &f)?;
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("braw develop"),
         });
@@ -506,6 +564,48 @@ impl GpuDeveloper {
         queue.submit([encoder.finish()]);
         Ok(black)
     }
+}
+
+/// Three output planes for `crop`, or [`GpuError::TooLarge`] when they
+/// exceed the device's limits.
+fn new_planes(device: &wgpu::Device, crop: Rect) -> Result<[wgpu::Buffer; 3], GpuError> {
+    let request = BufferRequest {
+        label: "braw output plane",
+        bytes: rgb_plane_bytes(crop),
+        usage: wgpu::BufferUsages::STORAGE,
+    };
+    check_limits(device, &[request])?;
+    Ok(["braw red", "braw green", "braw blue"].map(|label| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: request.bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+    }))
+}
+
+/// Fail before allocating scratch when a request or the frame's planes
+/// exceed the device's limits.
+fn check_scratch(
+    device: &wgpu::Device,
+    shape: &FrameShape,
+    f: &DevelopFootprint,
+) -> Result<(), GpuError> {
+    let planes = [
+        BufferRequest {
+            label: "braw luma",
+            bytes: luma_bytes(shape),
+            usage: wgpu::BufferUsages::STORAGE,
+        },
+        BufferRequest {
+            label: "braw chroma",
+            bytes: chroma_bytes(shape),
+            usage: wgpu::BufferUsages::STORAGE,
+        },
+    ];
+    check_limits(device, &planes)?;
+    check_limits(device, &f.requests()[1..])
 }
 
 /// The buffers [`GpuPipelines::record_develop`] needs for one frame
