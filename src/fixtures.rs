@@ -45,7 +45,7 @@ pub struct Fixture {
 }
 
 /// Every fixture frame.
-pub const FIXTURES: [Fixture; 22] = [
+pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "ump46k",
         camera_type: "Blackmagic URSA Mini Pro 4.6K",
@@ -330,6 +330,58 @@ pub const FIXTURES: [Fixture; 22] = [
         timescale: 24,
         frame_duration: 1,
         source: "B004_02260938_C078.braw",
+        source_frame: 0,
+    },
+    Fixture {
+        name: "pocket6k_c049",
+        camera_type: "Blackmagic Pocket Cinema Camera 6K",
+        manufacturer: "Blackmagic Design",
+        crop_origin: [16.0, 8.0],
+        crop_size: [6144.0, 2560.0],
+        viewing_bmdgen: 4,
+        anamorphic: None,
+        timescale: 24000,
+        frame_duration: 1001,
+        source: "A002_01131028_C049.braw",
+        source_frame: 0,
+    },
+    Fixture {
+        name: "pocket6kpro",
+        camera_type: "Blackmagic Pocket Cinema Camera 6K Pro",
+        manufacturer: "Blackmagic Design",
+        crop_origin: [16.0, 8.0],
+        crop_size: [6144.0, 3456.0],
+        viewing_bmdgen: 5,
+        anamorphic: None,
+        timescale: 25,
+        frame_duration: 1,
+        source: "Through-The-Watchmakers-Eye-1.braw",
+        source_frame: 0,
+    },
+    Fixture {
+        name: "ump46kg2",
+        camera_type: "Blackmagic URSA Mini Pro 4.6K G2",
+        manufacturer: "Blackmagic Design",
+        crop_origin: [16.0, 16.0],
+        crop_size: [4096.0, 2304.0],
+        viewing_bmdgen: 4,
+        anamorphic: None,
+        timescale: 24000,
+        frame_duration: 1001,
+        source: "A004_07092043_C006.braw",
+        source_frame: 0,
+    },
+    Fixture {
+        name: "ump12kolpf",
+        camera_type: "Blackmagic URSA Mini Pro 12K OLPF",
+        manufacturer: "Blackmagic Design",
+        crop_origin: [16.0, 8.0],
+        crop_size: [8192.0, 4320.0],
+        viewing_bmdgen: 5,
+        anamorphic: None,
+        timescale: 24,
+        frame_duration: 1,
+        source: "The-Baker.braw",
         source_frame: 0,
     },
 ];

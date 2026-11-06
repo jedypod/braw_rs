@@ -18,6 +18,10 @@ const CLIPS: &[(&str, u8, bool)] = &[
     ("ump12k_headlight", 1, true),
     ("ursacine12k_c032", 1, true),
     ("ursacine17k_c077", 1, false),
+    ("pocket6k_c049", 1, true),
+    ("pocket6kpro", 1, true),
+    ("ump46kg2", 1, true),
+    ("ump12kolpf", 1, true),
 ];
 
 fn f(p: &[u8], o: usize) -> f32 {
@@ -56,7 +60,9 @@ fn pipeline_matches_expected_parameters() {
             clip_on,
         );
         let mode = match name {
-            "ump12k_headlight" | "ursacine17k_c077" | "pyxis12k" => braw_rs::Mode::FourColor,
+            "ump12k_headlight" | "ursacine17k_c077" | "pyxis12k" | "ump12kolpf" => {
+                braw_rs::Mode::FourColor
+            }
             "ursacine12k_c032" => braw_rs::Mode::Large,
             _ => braw_rs::Mode::Classic,
         };

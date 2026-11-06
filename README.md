@@ -196,7 +196,7 @@ decoded planes; a sparse upload would shrink it.
   Camera 6K), the large-block layout (URSA Cine 12K/17K, URSA Mini Pro 12K
   at full resolution) and the four-colour layout (12K sensors at scaled
   resolutions). Entropy decoding, dequantisation, coefficient noise, the
-  inverse transforms and deblocking are verified bit-exact on 24 test
+  inverse transforms and deblocking are verified bit-exact on 28 test
   frames covering all four layouts.
 - Reduced scales: half, quarter and eighth decodes of every layout are
   verified bit-exact on 24 test decodes of 8 frames covering all four
