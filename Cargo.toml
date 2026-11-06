@@ -16,9 +16,18 @@ default = ["parallel"]
 parallel = ["dep:rayon"]
 # Time each stage of the frame decode (`profile`), for the bench example.
 bench = []
+# Reconstruct and colour-process frames on a GPU through wgpu, with a
+# device the caller provides.
+gpu = ["dep:wgpu"]
 
 [dependencies]
 rayon = { version = "1.10", optional = true }
+# Backend-agnostic: the application enables the wgpu backends it wants.
+wgpu = { version = "27", default-features = false, features = ["std", "wgsl"], optional = true }
+
+[dev-dependencies]
+pollster = "0.4"
+wgpu = { version = "27", default-features = false, features = ["std", "wgsl", "vulkan", "metal", "dx12"] }
 
 [[example]]
 name = "bench"

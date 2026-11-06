@@ -35,6 +35,8 @@ pub mod container;
 pub mod deblock;
 pub mod decoder;
 pub mod error;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 pub mod header;
 pub mod idct;
 pub mod noise;
