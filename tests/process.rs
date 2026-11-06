@@ -61,6 +61,32 @@ fn reconstruction_matches_expected() {
     assert!(failures.is_empty(), "{failures:?}");
 }
 
+/// The known-camera table gives, for each fixture's camera and codec mode,
+/// exactly the reconstruction parameters of its parameter block.
+#[test]
+fn camera_table_matches_parameter_blocks() {
+    let Some(dir) = std::env::var_os("BRAW_FIXTURES").map(PathBuf::from) else {
+        eprintln!("BRAW_FIXTURES not set; skipping");
+        return;
+    };
+    let idx = std::fs::read_to_string(dir.join("process/INDEX.txt")).unwrap();
+    let mut failures = Vec::new();
+    for line in idx.lines() {
+        let name = line.split_whitespace().next().unwrap();
+        let fixture = braw_rs::fixtures::find(name).expect("fixture entry");
+        let p = P(std::fs::read(dir.join(format!("process/{name}.P.bin"))).unwrap());
+        let sample = fixture.read(&dir).unwrap();
+        let picture = braw_rs::header::split_sample(&sample).unwrap().picture;
+        let mode = braw_rs::header::parse_header(picture).unwrap().mode;
+        let table = fixture.camera().params(mode);
+        if table.as_ref() != Some(&params(&p)) {
+            eprintln!("{name} ({}, {mode:?}): {table:?}", fixture.camera_type);
+            failures.push(name.to_string());
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
 /// The staged form, interpolated planes then conversion, gives the same
 /// RGB as the one-shot reconstruction, once per chroma method.
 #[test]
