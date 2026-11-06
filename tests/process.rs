@@ -59,3 +59,40 @@ fn reconstruction_matches_expected() {
     }
     assert!(failures.is_empty(), "{failures:?}");
 }
+
+/// The staged form, interpolated planes then conversion, gives the same
+/// RGB as the one-shot reconstruction, once per chroma method.
+#[test]
+fn staged_reconstruction_equals_one_shot() {
+    use braw_rs::reconstruct::{convert, interpolate};
+    let Some(dir) = std::env::var_os("BRAW_FIXTURES").map(PathBuf::from) else {
+        eprintln!("BRAW_FIXTURES not set; skipping");
+        return;
+    };
+    let idx = std::fs::read_to_string(dir.join("process/INDEX.txt")).unwrap();
+    let mut seen = Vec::new();
+    for line in idx.lines() {
+        let name = line.split_whitespace().next().unwrap();
+        let p = P(std::fs::read(dir.join(format!("process/{name}.P.bin"))).unwrap());
+        let cp = params(&p);
+        if desqueeze_2x(&p) || seen.contains(&cp.method) {
+            continue;
+        }
+        seen.push(cp.method);
+        let sample = std::fs::read(dir.join(format!("{name}.frame"))).unwrap();
+        let frame = braw_rs::decode_frame(&sample).unwrap();
+        let crop = crop(&p);
+        let planes = interpolate(&frame, &cp).unwrap();
+        assert_eq!(
+            (planes.width(), planes.height()),
+            (frame.width(), frame.height())
+        );
+        assert_eq!(planes.linear, cp.linear_input());
+        let staged = convert(&planes, &cp, crop).unwrap();
+        let one_shot = reconstruct(&frame, &cp, crop).unwrap();
+        assert!(
+            staged.data == one_shot.data,
+            "{name}: staged result differs"
+        );
+    }
+}
