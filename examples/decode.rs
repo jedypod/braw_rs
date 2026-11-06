@@ -2,7 +2,7 @@
 //!
 //! `decode <clip.braw> [frame] [out.ppm] [--linear|--film|--709] [--planes out.pgm]
 //!  [--stage planes|camera|wb|xyz|gamut|clipped] [--scale full|half|quarter|eighth]
-//!  [--no-deblock] [--no-desqueeze]`
+//!  [--no-deblock] [--no-desqueeze] [--gpu]`
 //!
 //! The default output is Blackmagic Film (generation 5) in the Blackmagic
 //! Wide Gamut; `--linear` writes scene-linear values scaled so that 1.0 maps
@@ -16,7 +16,9 @@
 //! clip. `--no-deblock` skips the in-loop deblocking filter.
 //! `--scale` decodes a reduced picture. Clips recorded through a 2x
 //! anamorphic lens are desqueezed vertically (`--no-desqueeze` keeps the
-//! coded aspect).
+//! coded aspect). `--gpu` (with the `gpu` feature) transforms full-scale
+//! frames and runs reconstruction and colour on the first GPU adapter; it
+//! does not desqueeze.
 
 use std::io::Write;
 
@@ -24,7 +26,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "usage: decode <clip.braw> [frame] [out.ppm] [--linear|--film|--709] [--planes out.pgm] [--stage planes|camera|wb|xyz|gamut|clipped] [--scale full|half|quarter|eighth] [--no-deblock] [--no-desqueeze]"
+            "usage: decode <clip.braw> [frame] [out.ppm] [--linear|--film|--709] [--planes out.pgm] [--stage planes|camera|wb|xyz|gamut|clipped] [--scale full|half|quarter|eighth] [--no-deblock] [--no-desqueeze] [--gpu]"
         );
         std::process::exit(2);
     }
@@ -41,6 +43,7 @@ fn main() {
     let mut scale = braw_rs::Scale::Full;
     let mut desqueeze = true;
     let mut deblock = true;
+    let mut gpu = false;
     let mut i = 4;
     while i < args.len() {
         match args[i].as_str() {
@@ -60,6 +63,7 @@ fn main() {
             }
             "--no-desqueeze" => desqueeze = false,
             "--no-deblock" => deblock = false,
+            "--gpu" => gpu = true,
             "--scale" => {
                 scale = match args.get(i + 1).map(String::as_str) {
                     Some("full") => braw_rs::Scale::Full,
@@ -153,6 +157,41 @@ fn main() {
         eprintln!("wrote interpolated luma to {out}");
         return;
     }
+    if gpu {
+        let squeeze = meta
+            .anamorphic()
+            .and_then(braw_rs::Desqueeze::from_metadata);
+        if squeeze.is_some() && desqueeze {
+            eprintln!("the GPU path does not desqueeze; add --no-desqueeze");
+            std::process::exit(2);
+        }
+        let settings = braw_rs::PipelineSettings {
+            generation: meta.viewing_bmdgen().unwrap_or(5) as u8,
+            gamut,
+            transfer,
+            ..frame_meta
+                .as_ref()
+                .map(braw_rs::PipelineSettings::from_frame_metadata)
+                .unwrap_or_default()
+        };
+        let pipeline = camera.pipeline(mode, &settings).unwrap_or_else(|| {
+            panic!(
+                "no colour calibration known for camera {:?}",
+                camera.camera_type()
+            )
+        });
+        let image = gpu_path::develop(
+            &sample,
+            &frame,
+            &options,
+            &params,
+            rect,
+            pipeline,
+            stage.as_deref(),
+        );
+        write_ppm(&out, &image);
+        return;
+    }
     let t = std::time::Instant::now();
     let squeeze = meta
         .anamorphic()
@@ -210,7 +249,12 @@ fn main() {
         }
     };
     eprintln!("colour processed in {:?}", t.elapsed());
-    let mut f = std::io::BufWriter::new(std::fs::File::create(&out).expect("create"));
+    write_ppm(&out, &image);
+}
+
+/// Write encoded RGB as a 16-bit PPM.
+fn write_ppm(out: &str, image: &braw_rs::color::Image) {
+    let mut f = std::io::BufWriter::new(std::fs::File::create(out).expect("create"));
     write!(f, "P6\n{} {}\n65535\n", image.width, image.height).unwrap();
     let mut buf = Vec::with_capacity(image.data.len() * 2);
     for &v in &image.data {
@@ -219,4 +263,110 @@ fn main() {
     }
     f.write_all(&buf).unwrap();
     eprintln!("wrote {out}");
+}
+
+#[cfg(not(feature = "gpu"))]
+mod gpu_path {
+    pub fn develop(
+        _: &[u8],
+        _: &braw_rs::Frame,
+        _: &braw_rs::DecodeOptions,
+        _: &braw_rs::CameraParams,
+        _: braw_rs::reconstruct::Rect,
+        _: braw_rs::color::Pipeline,
+        _: Option<&str>,
+    ) -> braw_rs::color::Image {
+        eprintln!("--gpu needs the gpu feature");
+        std::process::exit(2);
+    }
+}
+
+#[cfg(feature = "gpu")]
+mod gpu_path {
+    use braw_rs::gpu::{GpuDecoder, GpuDeveloper, Stage};
+
+    /// The image on the first GPU adapter: transformed there at the full
+    /// scale, uploaded from the host decode otherwise.
+    pub fn develop(
+        sample: &[u8],
+        frame: &braw_rs::Frame,
+        options: &braw_rs::DecodeOptions,
+        params: &braw_rs::CameraParams,
+        rect: braw_rs::reconstruct::Rect,
+        mut pipeline: braw_rs::color::Pipeline,
+        stage: Option<&str>,
+    ) -> braw_rs::color::Image {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
+            .expect("no GPU adapter");
+        let descriptor = wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&descriptor)).expect("device");
+        eprintln!("GPU: {}", adapter.get_info().name);
+        let stage = match stage {
+            None => Stage::Encoded,
+            Some(name) => {
+                pipeline.transfer = braw_rs::color::Transfer::Linear;
+                match name {
+                    "camera" => Stage::Camera,
+                    "wb" => Stage::WhiteBalanced,
+                    "xyz" => Stage::Xyz,
+                    "gamut" => Stage::Gamut,
+                    "clipped" => Stage::SoftClipped,
+                    other => {
+                        eprintln!("unknown stage {other}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+        };
+        let mut decoder = GpuDecoder::new(&device);
+        let mut developer = GpuDeveloper::with_pipelines(decoder.pipelines().clone());
+        let t = std::time::Instant::now();
+        let rgb = if frame.scale == braw_rs::Scale::Full {
+            let c = braw_rs::decoder::decode_coefficients(sample).expect("decode");
+            let gpu_frame = decoder
+                .decode_coefficients_with(&device, &queue, &c, options)
+                .expect("GPU transform");
+            developer.develop(
+                &device,
+                &queue,
+                &gpu_frame,
+                params,
+                rect,
+                Some(&pipeline),
+                stage,
+            )
+        } else {
+            developer.develop_frame(&device, &queue, frame, params, rect, Some(&pipeline), stage)
+        }
+        .unwrap_or_else(|e| {
+            eprintln!("cannot process this frame on the GPU: {e}");
+            std::process::exit(1);
+        });
+        let planes = rgb.download(&device, &queue).expect("download");
+        eprintln!("GPU decode and develop with download in {:?}", t.elapsed());
+        let n = planes.width * planes.height;
+        let mut data = Vec::with_capacity(3 * n);
+        for i in 0..n {
+            data.extend(planes.planes.iter().map(|p| p[i]));
+        }
+        if stage == Stage::Encoded {
+            return braw_rs::color::Image {
+                width: planes.width,
+                height: planes.height,
+                data,
+            };
+        }
+        // The linear stages are written scene-linear, as on the host.
+        pipeline.encode(&braw_rs::Rgb {
+            width: planes.width,
+            height: planes.height,
+            data,
+            black: planes.black,
+        })
+    }
 }
