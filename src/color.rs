@@ -7,6 +7,7 @@
 //! primaries.
 
 use crate::camera_color::{self, CameraColor};
+use crate::error::{Error, Result};
 use crate::reconstruct::Rgb;
 
 /// A 3x3 matrix, row-major: `out[i] = sum_j m[i][j] * in[j]`.
@@ -440,6 +441,15 @@ pub struct Image {
     pub data: Vec<f32>,
 }
 
+impl Image {
+    /// Samples (`3 * width * height`) of an image of `width` x `height`,
+    /// the size an output buffer of [`Pipeline::apply_into`] or
+    /// [`Pipeline::encode_into`] needs.
+    pub fn len_for(width: usize, height: usize) -> usize {
+        3 * width * height
+    }
+}
+
 /// A configured colour pipeline from linear camera RGB to encoded output.
 ///
 /// [`Pipeline::apply`] runs every stage in one pass. To look at the image
@@ -601,55 +611,138 @@ impl Pipeline {
 
     /// Process a whole image: every stage in one pass.
     pub fn apply(&self, rgb: &Rgb) -> Image {
+        let mut data = vec![0f32; Image::len_for(rgb.width, rgb.height)];
+        map_pixels_into(rgb, &mut data, |p| self.pixel(p));
         Image {
             width: rgb.width,
             height: rgb.height,
-            data: map_pixels(rgb, |p| self.pixel(p)),
+            data,
         }
+    }
+
+    /// [`Pipeline::apply`] into a caller buffer of at least
+    /// [`Image::len_for`] the size of `rgb`, for reusing one buffer across
+    /// frames. The first that many samples are written, interleaved and
+    /// row-major; the rest are left alone. Returns
+    /// [`Error::InvalidArgument`] when `out` is too small.
+    ///
+    /// The other stages have `_into` forms with the same contract; the
+    /// allocating forms call them.
+    pub fn apply_into(&self, rgb: &Rgb, out: &mut [f32]) -> Result<()> {
+        check_out(rgb, out)?;
+        map_pixels_into(rgb, out, |p| self.pixel(p));
+        Ok(())
     }
 
     /// Stage 1: white balance ([`white_balance`] about [`Pipeline::black`]).
     pub fn white_balance(&self, rgb: &Rgb) -> Rgb {
-        white_balance_about(rgb, self.black, self.gains, self.white_clamp)
+        self.stage(rgb, |rgb, out| self.white_balance_into(rgb, out))
+    }
+
+    /// [`Pipeline::white_balance`] into a caller buffer (see
+    /// [`Pipeline::apply_into`]).
+    pub fn white_balance_into(&self, rgb: &Rgb, out: &mut [f32]) -> Result<()> {
+        check_out(rgb, out)?;
+        white_balance_about(rgb, out, self.black, self.gains, self.white_clamp);
+        Ok(())
     }
 
     /// Stage 2: white-balanced camera RGB to the output gamut
     /// ([`Pipeline::matrix`]).
     pub fn to_gamut(&self, wb: &Rgb) -> Rgb {
-        transform_about(wb, self.black, &self.matrix)
+        self.stage(wb, |rgb, out| self.to_gamut_into(rgb, out))
+    }
+
+    /// [`Pipeline::to_gamut`] into a caller buffer (see
+    /// [`Pipeline::apply_into`]).
+    pub fn to_gamut_into(&self, wb: &Rgb, out: &mut [f32]) -> Result<()> {
+        check_out(wb, out)?;
+        transform_about(wb, out, self.black, &self.matrix);
+        Ok(())
     }
 
     /// White-balanced camera RGB to CIE XYZ, D65 white ([`Pipeline::xyz`]).
     /// An alternative to [`Pipeline::to_gamut`]; the later stages do not use it.
     pub fn to_xyz(&self, wb: &Rgb) -> Rgb {
-        transform_about(wb, self.black, &self.xyz)
+        self.stage(wb, |rgb, out| self.to_xyz_into(rgb, out))
+    }
+
+    /// [`Pipeline::to_xyz`] into a caller buffer (see
+    /// [`Pipeline::apply_into`]).
+    pub fn to_xyz_into(&self, wb: &Rgb, out: &mut [f32]) -> Result<()> {
+        check_out(wb, out)?;
+        transform_about(wb, out, self.black, &self.xyz);
+        Ok(())
     }
 
     /// Stage 3: the saturation soft clip of an image in the output gamut, or
     /// a copy of it when the soft clip is disabled.
     pub fn soft_clip(&self, gamut: &Rgb) -> Rgb {
+        self.stage(gamut, |rgb, out| self.soft_clip_into(rgb, out))
+    }
+
+    /// [`Pipeline::soft_clip`] into a caller buffer (see
+    /// [`Pipeline::apply_into`]).
+    pub fn soft_clip_into(&self, gamut: &Rgb, out: &mut [f32]) -> Result<()> {
+        check_out(gamut, out)?;
         match &self.soft_clip {
-            Some(sc) => soft_clip_about(gamut, self.black, sc),
-            None => Rgb {
-                black: self.black as f32,
-                ..gamut.clone()
-            },
+            Some(sc) => soft_clip_about(gamut, out, self.black, sc),
+            None => {
+                let n = Image::len_for(gamut.width, gamut.height);
+                out[..n].copy_from_slice(&gamut.data[..n]);
+            }
         }
+        Ok(())
     }
 
     /// Stage 4: exposure scale and output transfer function.
     pub fn encode(&self, rgb: &Rgb) -> Image {
-        encode_about(rgb, self.black, self.scale, self.transfer)
+        let mut data = vec![0f32; Image::len_for(rgb.width, rgb.height)];
+        encode_about(rgb, &mut data, self.black, self.scale, self.transfer);
+        Image {
+            width: rgb.width,
+            height: rgb.height,
+            data,
+        }
+    }
+
+    /// [`Pipeline::encode`] into a caller buffer (see
+    /// [`Pipeline::apply_into`]).
+    pub fn encode_into(&self, rgb: &Rgb, out: &mut [f32]) -> Result<()> {
+        check_out(rgb, out)?;
+        encode_about(rgb, out, self.black, self.scale, self.transfer);
+        Ok(())
+    }
+
+    /// Run a linear stage into a new image with black at [`Pipeline::black`].
+    fn stage(&self, rgb: &Rgb, f: impl FnOnce(&Rgb, &mut [f32]) -> Result<()>) -> Rgb {
+        let mut data = vec![0f32; Image::len_for(rgb.width, rgb.height)];
+        f(rgb, &mut data).expect("buffer sized for the image");
+        Rgb {
+            width: rgb.width,
+            height: rgb.height,
+            data,
+            black: self.black as f32,
+        }
     }
 }
 
-/// Apply `f` to every pixel of `rgb`, a row per task.
-fn map_pixels(rgb: &Rgb, f: impl Fn([f32; 3]) -> [f32; 3] + Sync) -> Vec<f32> {
-    let mut data = vec![0f32; rgb.data.len()];
+/// Check that `out` holds the samples of an image the size of `rgb`.
+fn check_out(rgb: &Rgb, out: &[f32]) -> Result<()> {
+    if out.len() < Image::len_for(rgb.width, rgb.height) {
+        return Err(Error::InvalidArgument("output buffer too small"));
+    }
+    Ok(())
+}
+
+/// Write `f` of every pixel of `rgb` to the first `3 * width * height`
+/// samples of `out`, a row per task.
+fn map_pixels_into(rgb: &Rgb, out: &mut [f32], f: impl Fn([f32; 3]) -> [f32; 3] + Sync) {
     let w = rgb.width;
     if w == 0 {
-        return data;
+        return;
     }
+    let out = &mut out[..Image::len_for(w, rgb.height)];
     let row = |(y, out): (usize, &mut [f32])| {
         for x in 0..w {
             let p = f(rgb.pixel(x, y));
@@ -659,19 +752,25 @@ fn map_pixels(rgb: &Rgb, f: impl Fn([f32; 3]) -> [f32; 3] + Sync) -> Vec<f32> {
     #[cfg(feature = "parallel")]
     {
         use rayon::prelude::*;
-        data.par_chunks_mut(3 * w).enumerate().for_each(row);
+        out.par_chunks_mut(3 * w).enumerate().for_each(row);
     }
     #[cfg(not(feature = "parallel"))]
-    data.chunks_mut(3 * w).enumerate().for_each(row);
-    data
+    out.chunks_mut(3 * w).enumerate().for_each(row);
 }
 
-/// A linear image like `rgb` holding `f` of every pixel, with black at `black`.
-fn map_linear(rgb: &Rgb, black: f64, f: impl Fn([f64; 3]) -> [f64; 3] + Sync) -> Rgb {
-    let data = map_pixels(rgb, |p| {
+/// Write `f` of every pixel of `rgb`, in double precision, to `out`.
+fn map_linear_into(rgb: &Rgb, out: &mut [f32], f: impl Fn([f64; 3]) -> [f64; 3] + Sync) {
+    map_pixels_into(rgb, out, |p| {
         let o = f([p[0] as f64, p[1] as f64, p[2] as f64]);
         [o[0] as f32, o[1] as f32, o[2] as f32]
     });
+}
+
+/// A linear image like `rgb` made by one of the `*_about` stages, with
+/// black at `black`.
+fn linear_image(rgb: &Rgb, black: f64, f: impl FnOnce(&mut [f32])) -> Rgb {
+    let mut data = vec![0f32; Image::len_for(rgb.width, rgb.height)];
+    f(&mut data);
     Rgb {
         width: rgb.width,
         height: rgb.height,
@@ -680,8 +779,8 @@ fn map_linear(rgb: &Rgb, black: f64, f: impl Fn([f64; 3]) -> [f64; 3] + Sync) ->
     }
 }
 
-fn white_balance_about(rgb: &Rgb, black: f64, gains: [f64; 3], white_clamp: f64) -> Rgb {
-    map_linear(rgb, black, |c| {
+fn white_balance_about(rgb: &Rgb, out: &mut [f32], black: f64, gains: [f64; 3], white_clamp: f64) {
+    map_linear_into(rgb, out, |c| {
         let mut o = [0f64; 3];
         for i in 0..3 {
             o[i] = ((c[i] - black) * gains[i] + black).min(white_clamp);
@@ -690,57 +789,64 @@ fn white_balance_about(rgb: &Rgb, black: f64, gains: [f64; 3], white_clamp: f64)
     })
 }
 
-fn transform_about(rgb: &Rgb, black: f64, m: &Mat3) -> Rgb {
-    map_linear(rgb, black, |c| {
+fn transform_about(rgb: &Rgb, out: &mut [f32], black: f64, m: &Mat3) {
+    map_linear_into(rgb, out, |c| {
         let o = mat3_apply(m, [c[0] - black, c[1] - black, c[2] - black]);
         [o[0] + black, o[1] + black, o[2] + black]
     })
 }
 
-fn soft_clip_about(rgb: &Rgb, black: f64, sc: &SoftClip) -> Rgb {
-    map_linear(rgb, black, |c| {
+fn soft_clip_about(rgb: &Rgb, out: &mut [f32], black: f64, sc: &SoftClip) {
+    map_linear_into(rgb, out, |c| {
         sc.knee(c, mat3_apply(&sc.desaturate, c), black)
     })
 }
 
-fn encode_about(rgb: &Rgb, black: f64, scale: f64, transfer: Transfer) -> Image {
-    Image {
-        width: rgb.width,
-        height: rgb.height,
-        data: map_pixels(rgb, |p| {
-            let mut e = [0f32; 3];
-            for i in 0..3 {
-                e[i] = transfer.encode(((p[i] as f64 - black) * scale) as f32);
-            }
-            e
-        }),
-    }
+fn encode_about(rgb: &Rgb, out: &mut [f32], black: f64, scale: f64, transfer: Transfer) {
+    map_pixels_into(rgb, out, |p| {
+        let mut e = [0f32; 3];
+        for i in 0..3 {
+            e[i] = transfer.encode(((p[i] as f64 - black) * scale) as f32);
+        }
+        e
+    })
 }
 
 /// White balance: `(c - black) * gains + black`, clamped above at
 /// `white_clamp` (65535 in [`Pipeline`]), with black at `rgb.black`.
 pub fn white_balance(rgb: &Rgb, gains: [f64; 3], white_clamp: f64) -> Rgb {
-    white_balance_about(rgb, rgb.black as f64, gains, white_clamp)
+    let black = rgb.black as f64;
+    linear_image(rgb, black, |out| {
+        white_balance_about(rgb, out, black, gains, white_clamp)
+    })
 }
 
 /// Apply a 3x3 colour matrix about black: `m * (c - black) + black`, with
 /// black at `rgb.black`. With [`camera_to_gamut`] or [`camera_to_xyz`] on a
 /// white-balanced image this gives the output gamut or CIE XYZ.
 pub fn transform(rgb: &Rgb, m: &Mat3) -> Rgb {
-    transform_about(rgb, rgb.black as f64, m)
+    let black = rgb.black as f64;
+    linear_image(rgb, black, |out| transform_about(rgb, out, black, m))
 }
 
 /// The saturation soft clip of an image in the output gamut the
 /// [`SoftClip`] was made for, with black at `rgb.black`.
 pub fn soft_clip(rgb: &Rgb, sc: &SoftClip) -> Rgb {
-    soft_clip_about(rgb, rgb.black as f64, sc)
+    let black = rgb.black as f64;
+    linear_image(rgb, black, |out| soft_clip_about(rgb, out, black, sc))
 }
 
 /// Encode a linear image: `transfer((c - black) * scale)`, with black at
 /// `rgb.black`. With [`Transfer::Linear`] this gives scene-linear values
 /// (18% grey at 0.18 for [`Pipeline::scale`]).
 pub fn encode(rgb: &Rgb, scale: f64, transfer: Transfer) -> Image {
-    encode_about(rgb, rgb.black as f64, scale, transfer)
+    let mut data = vec![0f32; Image::len_for(rgb.width, rgb.height)];
+    encode_about(rgb, &mut data, rgb.black as f64, scale, transfer);
+    Image {
+        width: rgb.width,
+        height: rgb.height,
+        data,
+    }
 }
 
 #[cfg(test)]
