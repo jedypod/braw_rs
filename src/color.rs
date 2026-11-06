@@ -34,6 +34,22 @@ pub fn mat3_apply(m: &Mat3, v: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+/// A 3x3 matrix in single precision, row-major, for per-pixel work.
+pub type Mat3F = [[f32; 3]; 3];
+
+/// `m` rounded to single precision.
+pub fn mat3_to_f32(m: &Mat3) -> Mat3F {
+    m.map(|row| row.map(|v| v as f32))
+}
+
+/// The matrix-vector product `m * v` in single precision, each row summed
+/// left to right: `(m[i][0] * v[0] + m[i][1] * v[1]) + m[i][2] * v[2]`,
+/// every product rounded before it is added.
+#[inline]
+pub fn mat3_apply_f32(m: &Mat3F, v: [f32; 3]) -> [f32; 3] {
+    m.map(|row| row[0] * v[0] + row[1] * v[1] + row[2] * v[2])
+}
+
 /// The inverse of a non-singular matrix.
 pub fn mat3_invert(m: &Mat3) -> Mat3 {
     let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
@@ -405,11 +421,52 @@ pub struct SoftClip {
 }
 
 impl SoftClip {
-    /// Blend a pixel `c1` in the output gamut towards its desaturated
-    /// counterpart `c3`, both on the 16-bit scale with black at `black`.
+    /// The per-pixel form: every parameter rounded to single precision.
+    pub fn to_f32(&self) -> SoftClipF32 {
+        SoftClipF32 {
+            desaturate: mat3_to_f32(&self.desaturate),
+            threshold: self.threshold as f32,
+            knee_a: self.knee_a as f32,
+            knee_b: self.knee_b as f32,
+            shadow_scale: self.shadow_scale as f32,
+            gain: self.gain as f32,
+        }
+    }
+}
+
+/// The parameters of a [`SoftClip`] in single precision, as the per-pixel
+/// work uses them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SoftClipF32 {
+    /// [`SoftClip::desaturate`].
+    pub desaturate: Mat3F,
+    /// [`SoftClip::threshold`].
+    pub threshold: f32,
+    /// [`SoftClip::knee_a`].
+    pub knee_a: f32,
+    /// [`SoftClip::knee_b`].
+    pub knee_b: f32,
+    /// [`SoftClip::shadow_scale`].
+    pub shadow_scale: f32,
+    /// [`SoftClip::gain`].
+    pub gain: f32,
+}
+
+impl SoftClipF32 {
+    /// The soft clip of one pixel `c` in the output gamut, on the 16-bit
+    /// scale with black at `black`: `c` blended towards
+    /// `desaturate * c` by the knee of its saturation.
+    ///
+    /// Single precision in this order, each operation rounded:
+    /// `d = c - black`; `sum = max((d0 + d1) + d2, 1e-4)`; `s = 0.5 *
+    /// ((sum + max(d)) - 4 * min(d)) / sum`; `s' = knee_b + knee_a * s`
+    /// above the threshold, else `s`; `r = s' / s - 1` (0 unless `s >
+    /// 0`); `l = clamp(sum * shadow_scale, 0, 1)`; `w = -(l * r) * gain`;
+    /// `out = c + (desaturate * c - c) * w`.
     #[inline]
-    fn knee(&self, c1: [f64; 3], c3: [f64; 3], black: f64) -> [f64; 3] {
-        let d = [c1[0] - black, c1[1] - black, c1[2] - black];
+    pub fn apply(&self, c: [f32; 3], black: f32) -> [f32; 3] {
+        let c3 = mat3_apply_f32(&self.desaturate, c);
+        let d = [c[0] - black, c[1] - black, c[2] - black];
         let sum = (d[0] + d[1] + d[2]).max(1e-4);
         let mx = d[0].max(d[1]).max(d[2]);
         let mn = d[0].min(d[1]).min(d[2]);
@@ -423,9 +480,9 @@ impl SoftClip {
         let l = (sum * self.shadow_scale).clamp(0.0, 1.0);
         let w = -(l * r) * self.gain;
         [
-            c1[0] + (c3[0] - c1[0]) * w,
-            c1[1] + (c3[1] - c1[1]) * w,
-            c1[2] + (c3[2] - c1[2]) * w,
+            c[0] + (c3[0] - c[0]) * w,
+            c[1] + (c3[1] - c[1]) * w,
+            c[2] + (c3[2] - c[2]) * w,
         ]
     }
 }
@@ -525,9 +582,12 @@ impl PipelineSettings {
 ///
 /// The intermediate images stay on the input's 16-bit scale with black at
 /// [`Pipeline::black`]; [`Pipeline::encode`] (or [`encode`] with
-/// [`Transfer::Linear`]) turns any of them into scene-linear values. The
-/// staged result equals [`Pipeline::apply`] up to `f32` rounding of the
-/// intermediate images.
+/// [`Transfer::Linear`]) turns any of them into scene-linear values.
+///
+/// The fields are derived in double precision; the per-pixel work runs in
+/// single precision on their rounded values ([`Pipeline::to_f32`]), one
+/// operation at a time in a fixed order, so the staged result equals
+/// [`Pipeline::apply`] exactly and a GPU can repeat it bit for bit.
 #[derive(Clone, Debug)]
 pub struct Pipeline {
     /// White-balance gains, applied about black.
@@ -671,30 +731,36 @@ impl Pipeline {
         }
     }
 
-    /// Process one linear camera RGB pixel.
+    /// The per-pixel form of the pipeline: its gains, levels, matrices
+    /// and soft clip rounded to single precision. The image methods build
+    /// it once per call; [`Pipeline::pixel`] builds it every time, so to
+    /// process many pixels one by one, build it once and call
+    /// [`PipelineF32::pixel`].
+    pub fn to_f32(&self) -> PipelineF32 {
+        PipelineF32 {
+            gains: self.gains.map(|g| g as f32),
+            black: self.black as f32,
+            white_clamp: self.white_clamp as f32,
+            matrix: mat3_to_f32(&self.matrix),
+            xyz: mat3_to_f32(&self.xyz),
+            soft_clip: self.soft_clip.as_ref().map(SoftClip::to_f32),
+            scale: self.scale as f32,
+            transfer: self.transfer,
+        }
+    }
+
+    /// Process one linear camera RGB pixel: every stage
+    /// ([`PipelineF32::pixel`]).
     #[inline]
     pub fn pixel(&self, rgb: [f32; 3]) -> [f32; 3] {
-        let b = self.black;
-        let mut c = [0f64; 3];
-        for i in 0..3 {
-            c[i] = ((rgb[i] as f64 - b) * self.gains[i] + b).min(self.white_clamp);
-        }
-        let c1 = mat3_apply(&self.matrix, c);
-        let out = match &self.soft_clip {
-            None => c1,
-            Some(sc) => sc.knee(c1, mat3_apply(&sc.m3, c), b),
-        };
-        let mut e = [0f32; 3];
-        for i in 0..3 {
-            e[i] = self.transfer.encode(((out[i] - b) * self.scale) as f32);
-        }
-        e
+        self.to_f32().pixel(rgb)
     }
 
     /// Process a whole image: every stage in one pass.
     pub fn apply(&self, rgb: &Rgb) -> Image {
         let mut data = vec![0f32; Image::len_for(rgb.width, rgb.height)];
-        map_pixels_into(rgb, &mut data, |p| self.pixel(p));
+        let px = self.to_f32();
+        map_pixels_into(rgb, &mut data, |p| px.pixel(p));
         Image {
             width: rgb.width,
             height: rgb.height,
@@ -712,7 +778,8 @@ impl Pipeline {
     /// allocating forms call them.
     pub fn apply_into(&self, rgb: &Rgb, out: &mut [f32]) -> Result<()> {
         check_out(rgb, out)?;
-        map_pixels_into(rgb, out, |p| self.pixel(p));
+        let px = self.to_f32();
+        map_pixels_into(rgb, out, |p| px.pixel(p));
         Ok(())
     }
 
@@ -725,7 +792,8 @@ impl Pipeline {
     /// [`Pipeline::apply_into`]).
     pub fn white_balance_into(&self, rgb: &Rgb, out: &mut [f32]) -> Result<()> {
         check_out(rgb, out)?;
-        white_balance_about(rgb, out, self.black, self.gains, self.white_clamp);
+        let px = self.to_f32();
+        map_pixels_into(rgb, out, |c| px.white_balance(c));
         Ok(())
     }
 
@@ -739,7 +807,8 @@ impl Pipeline {
     /// [`Pipeline::apply_into`]).
     pub fn to_gamut_into(&self, wb: &Rgb, out: &mut [f32]) -> Result<()> {
         check_out(wb, out)?;
-        transform_about(wb, out, self.black, &self.matrix);
+        let px = self.to_f32();
+        map_pixels_into(wb, out, |c| px.to_gamut(c));
         Ok(())
     }
 
@@ -753,7 +822,8 @@ impl Pipeline {
     /// [`Pipeline::apply_into`]).
     pub fn to_xyz_into(&self, wb: &Rgb, out: &mut [f32]) -> Result<()> {
         check_out(wb, out)?;
-        transform_about(wb, out, self.black, &self.xyz);
+        let px = self.to_f32();
+        map_pixels_into(wb, out, |c| px.to_xyz(c));
         Ok(())
     }
 
@@ -768,7 +838,7 @@ impl Pipeline {
     pub fn soft_clip_into(&self, gamut: &Rgb, out: &mut [f32]) -> Result<()> {
         check_out(gamut, out)?;
         match &self.soft_clip {
-            Some(sc) => soft_clip_about(gamut, out, self.black, sc),
+            Some(sc) => soft_clip_about(gamut, out, self.black as f32, &sc.to_f32()),
             None => {
                 let n = Image::len_for(gamut.width, gamut.height);
                 out[..n].copy_from_slice(&gamut.data[..n]);
@@ -780,7 +850,8 @@ impl Pipeline {
     /// Stage 4: exposure scale and output transfer function.
     pub fn encode(&self, rgb: &Rgb) -> Image {
         let mut data = vec![0f32; Image::len_for(rgb.width, rgb.height)];
-        encode_about(rgb, &mut data, self.black, self.scale, self.transfer);
+        self.encode_into(rgb, &mut data)
+            .expect("buffer sized for the image");
         Image {
             width: rgb.width,
             height: rgb.height,
@@ -792,7 +863,8 @@ impl Pipeline {
     /// [`Pipeline::apply_into`]).
     pub fn encode_into(&self, rgb: &Rgb, out: &mut [f32]) -> Result<()> {
         check_out(rgb, out)?;
-        encode_about(rgb, out, self.black, self.scale, self.transfer);
+        let px = self.to_f32();
+        map_pixels_into(rgb, out, |c| px.encode(c));
         Ok(())
     }
 
@@ -806,6 +878,76 @@ impl Pipeline {
             data,
             black: self.black as f32,
         }
+    }
+}
+
+/// The per-pixel form of a [`Pipeline`] ([`Pipeline::to_f32`]): its
+/// parameters rounded to single precision, and the stages as functions of
+/// one pixel. Every operation is single precision and rounded on its own
+/// (no fused multiply-adds), in the order the stage functions document,
+/// so the result is reproducible on any IEEE 754 machine, a GPU included,
+/// up to the transfer functions' `powf`, `ln` and `exp`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PipelineF32 {
+    /// White-balance gains.
+    pub gains: [f32; 3],
+    /// Black level of the input.
+    pub black: f32,
+    /// Upper clamp after white balance.
+    pub white_clamp: f32,
+    /// Camera-to-gamut matrix.
+    pub matrix: Mat3F,
+    /// Camera-to-XYZ matrix.
+    pub xyz: Mat3F,
+    /// Saturation soft clip, if enabled.
+    pub soft_clip: Option<SoftClipF32>,
+    /// Scale from 16-bit values above black to scene linear.
+    pub scale: f32,
+    /// Output transfer function.
+    pub transfer: Transfer,
+}
+
+impl PipelineF32 {
+    /// Stage 1 of one pixel ([`white_balance_pixel`]).
+    #[inline]
+    pub fn white_balance(&self, c: [f32; 3]) -> [f32; 3] {
+        white_balance_pixel(c, self.black, self.gains, self.white_clamp)
+    }
+
+    /// Stage 2 of one white-balanced pixel ([`transform_pixel`] with the
+    /// camera-to-gamut matrix).
+    #[inline]
+    pub fn to_gamut(&self, c: [f32; 3]) -> [f32; 3] {
+        transform_pixel(&self.matrix, c, self.black)
+    }
+
+    /// One white-balanced pixel to CIE XYZ ([`transform_pixel`] with the
+    /// camera-to-XYZ matrix).
+    #[inline]
+    pub fn to_xyz(&self, c: [f32; 3]) -> [f32; 3] {
+        transform_pixel(&self.xyz, c, self.black)
+    }
+
+    /// Stage 3 of one pixel in the output gamut ([`SoftClipF32::apply`]),
+    /// or the pixel unchanged without a soft clip.
+    #[inline]
+    pub fn soft_clip(&self, c: [f32; 3]) -> [f32; 3] {
+        match &self.soft_clip {
+            Some(sc) => sc.apply(c, self.black),
+            None => c,
+        }
+    }
+
+    /// Stage 4 of one pixel ([`encode_pixel`]).
+    #[inline]
+    pub fn encode(&self, c: [f32; 3]) -> [f32; 3] {
+        encode_pixel(c, self.black, self.scale, self.transfer)
+    }
+
+    /// Every stage of one linear camera RGB pixel, one after another.
+    #[inline]
+    pub fn pixel(&self, rgb: [f32; 3]) -> [f32; 3] {
+        self.encode(self.soft_clip(self.to_gamut(self.white_balance(rgb))))
     }
 }
 
@@ -840,66 +982,50 @@ fn map_pixels_into(rgb: &Rgb, out: &mut [f32], f: impl Fn([f32; 3]) -> [f32; 3] 
     out.chunks_mut(3 * w).enumerate().for_each(row);
 }
 
-/// Write `f` of every pixel of `rgb`, in double precision, to `out`.
-fn map_linear_into(rgb: &Rgb, out: &mut [f32], f: impl Fn([f64; 3]) -> [f64; 3] + Sync) {
-    map_pixels_into(rgb, out, |p| {
-        let o = f([p[0] as f64, p[1] as f64, p[2] as f64]);
-        [o[0] as f32, o[1] as f32, o[2] as f32]
-    });
-}
-
-/// A linear image like `rgb` made by one of the `*_about` stages, with
-/// black at `black`.
-fn linear_image(rgb: &Rgb, black: f64, f: impl FnOnce(&mut [f32])) -> Rgb {
+/// A linear image the size of `rgb` and with its black level, its samples
+/// written by `f`.
+fn linear_image(rgb: &Rgb, f: impl FnOnce(&mut [f32])) -> Rgb {
     let mut data = vec![0f32; Image::len_for(rgb.width, rgb.height)];
     f(&mut data);
     Rgb {
         width: rgb.width,
         height: rgb.height,
         data,
-        black: black as f32,
+        black: rgb.black,
     }
 }
 
-fn white_balance_about(rgb: &Rgb, out: &mut [f32], black: f64, gains: [f64; 3], white_clamp: f64) {
-    map_linear_into(rgb, out, |c| {
-        let mut o = [0f64; 3];
-        for i in 0..3 {
-            o[i] = ((c[i] - black) * gains[i] + black).min(white_clamp);
-        }
-        o
-    })
+/// White balance of one pixel: `min((c - black) * gain + black,
+/// white_clamp)` per channel, in single precision in that order.
+#[inline]
+pub fn white_balance_pixel(c: [f32; 3], black: f32, gains: [f32; 3], white_clamp: f32) -> [f32; 3] {
+    [0, 1, 2].map(|i| ((c[i] - black) * gains[i] + black).min(white_clamp))
 }
 
-fn transform_about(rgb: &Rgb, out: &mut [f32], black: f64, m: &Mat3) {
-    map_linear_into(rgb, out, |c| {
-        let o = mat3_apply(m, [c[0] - black, c[1] - black, c[2] - black]);
-        [o[0] + black, o[1] + black, o[2] + black]
-    })
+/// A matrix applied to one pixel about black: `m * (c - black) + black`,
+/// in single precision with the rows summed as in [`mat3_apply_f32`].
+#[inline]
+pub fn transform_pixel(m: &Mat3F, c: [f32; 3], black: f32) -> [f32; 3] {
+    mat3_apply_f32(m, [c[0] - black, c[1] - black, c[2] - black]).map(|v| v + black)
 }
 
-fn soft_clip_about(rgb: &Rgb, out: &mut [f32], black: f64, sc: &SoftClip) {
-    map_linear_into(rgb, out, |c| {
-        sc.knee(c, mat3_apply(&sc.desaturate, c), black)
-    })
+/// One pixel encoded: `transfer((c - black) * scale)` per channel, the
+/// argument in single precision.
+#[inline]
+pub fn encode_pixel(c: [f32; 3], black: f32, scale: f32, transfer: Transfer) -> [f32; 3] {
+    c.map(|v| transfer.encode((v - black) * scale))
 }
 
-fn encode_about(rgb: &Rgb, out: &mut [f32], black: f64, scale: f64, transfer: Transfer) {
-    map_pixels_into(rgb, out, |p| {
-        let mut e = [0f32; 3];
-        for i in 0..3 {
-            e[i] = transfer.encode(((p[i] as f64 - black) * scale) as f32);
-        }
-        e
-    })
+fn soft_clip_about(rgb: &Rgb, out: &mut [f32], black: f32, sc: &SoftClipF32) {
+    map_pixels_into(rgb, out, |c| sc.apply(c, black))
 }
 
 /// White balance: `(c - black) * gains + black`, clamped above at
 /// `white_clamp` (65535 in [`Pipeline`]), with black at `rgb.black`.
 pub fn white_balance(rgb: &Rgb, gains: [f64; 3], white_clamp: f64) -> Rgb {
-    let black = rgb.black as f64;
-    linear_image(rgb, black, |out| {
-        white_balance_about(rgb, out, black, gains, white_clamp)
+    let (black, gains, clamp) = (rgb.black, gains.map(|g| g as f32), white_clamp as f32);
+    linear_image(rgb, |out| {
+        map_pixels_into(rgb, out, |c| white_balance_pixel(c, black, gains, clamp))
     })
 }
 
@@ -907,15 +1033,17 @@ pub fn white_balance(rgb: &Rgb, gains: [f64; 3], white_clamp: f64) -> Rgb {
 /// black at `rgb.black`. With [`camera_to_gamut`] or [`camera_to_xyz`] on a
 /// white-balanced image this gives the output gamut or CIE XYZ.
 pub fn transform(rgb: &Rgb, m: &Mat3) -> Rgb {
-    let black = rgb.black as f64;
-    linear_image(rgb, black, |out| transform_about(rgb, out, black, m))
+    let (black, m) = (rgb.black, mat3_to_f32(m));
+    linear_image(rgb, |out| {
+        map_pixels_into(rgb, out, |c| transform_pixel(&m, c, black))
+    })
 }
 
 /// The saturation soft clip of an image in the output gamut the
 /// [`SoftClip`] was made for, with black at `rgb.black`.
 pub fn soft_clip(rgb: &Rgb, sc: &SoftClip) -> Rgb {
-    let black = rgb.black as f64;
-    linear_image(rgb, black, |out| soft_clip_about(rgb, out, black, sc))
+    let sc = sc.to_f32();
+    linear_image(rgb, |out| soft_clip_about(rgb, out, rgb.black, &sc))
 }
 
 /// Encode a linear image: `transfer((c - black) * scale)`, with black at
@@ -923,7 +1051,8 @@ pub fn soft_clip(rgb: &Rgb, sc: &SoftClip) -> Rgb {
 /// (18% grey at 0.18 for [`Pipeline::scale`]).
 pub fn encode(rgb: &Rgb, scale: f64, transfer: Transfer) -> Image {
     let mut data = vec![0f32; Image::len_for(rgb.width, rgb.height)];
-    encode_about(rgb, &mut data, rgb.black as f64, scale, transfer);
+    let (black, scale) = (rgb.black, scale as f32);
+    map_pixels_into(rgb, &mut data, |c| encode_pixel(c, black, scale, transfer));
     Image {
         width: rgb.width,
         height: rgb.height,
@@ -1057,6 +1186,9 @@ mod tests {
             // steep start of the curved transfer functions; well under one
             // 16-bit output code
             assert!(worst < 4e-6, "{camera}: worst difference {worst:e}");
+            // the one-pass form runs the stages' own single-precision
+            // arithmetic, so it is not just close but equal
+            assert!(fused.data == staged.data, "{camera}: one pass differs");
 
             // XYZ: a white-balanced neutral above black lands on D65
             let xyz = pipe.to_xyz(&wb);

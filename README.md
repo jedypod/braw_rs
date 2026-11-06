@@ -91,8 +91,10 @@ reconstructed RGB; `encode` with `Transfer::Linear` turns any of them
 into scene-linear values. The same stages are free functions in
 `braw_rs::color` (`white_balance`, `transform`, `soft_clip`, `encode`)
 taking explicit gains, matrices (`camera_to_xyz`, `camera_to_gamut`) and
-scales. The staged result equals the one-pass result up to `f32`
-rounding of the intermediate images.
+scales. The gains and matrices are derived in `f64`; the per-pixel work
+runs in `f32`, one rounded operation at a time in a fixed order
+(`Pipeline::to_f32`, `PipelineF32`), so the staged result equals the
+one-pass result exactly.
 
 `examples/decode.rs` turns a frame into a 16-bit PPM in Blackmagic Film,
 scene-linear or Rec.709, or, with `--stage camera|wb|xyz|gamut|clipped`,
