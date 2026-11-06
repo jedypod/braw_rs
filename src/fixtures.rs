@@ -47,7 +47,7 @@ pub struct Fixture {
 }
 
 /// Every fixture frame.
-pub const FIXTURES: [Fixture; 26] = [
+pub const FIXTURES: [Fixture; 27] = [
     Fixture {
         name: "ump46k",
         camera_type: "Blackmagic URSA Mini Pro 4.6K",
@@ -410,6 +410,20 @@ pub const FIXTURES: [Fixture; 26] = [
         timescale: 24,
         frame_duration: 1,
         source: "The-Baker.braw",
+        source_frame: 0,
+    },
+    Fixture {
+        name: "sigmafpl",
+        camera_type: "SIGMA fp L",
+        variant: 1,
+        manufacturer: "SIGMA",
+        crop_origin: [8.0, 8.0],
+        crop_size: [3840.0, 2160.0],
+        viewing_bmdgen: 4,
+        anamorphic: None,
+        timescale: 24000,
+        frame_duration: 1001,
+        source: "FP_BMVA_002_Q0.braw",
         source_frame: 0,
     },
 ];
