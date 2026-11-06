@@ -7,6 +7,7 @@ use crate::deblock::{self, Plane, SideCodes, Weights};
 use crate::header::{FrameHeader, Mode};
 use crate::idct;
 use crate::noise::{self, Amplitudes, Rng};
+use crate::profile::{Clock, Stage};
 use crate::quant::{Quant, dequant};
 use crate::scale::{Scale, mb_geometry};
 use crate::tables::{self, NoiseSlot};
@@ -289,6 +290,7 @@ pub fn decode_tile(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileOutput {
     let cs = chroma_width;
     let (mut py, mut pc0, mut pc1) = (0i32, 0i32, 0i32);
     let mut cur = 0usize;
+    let mut clock = Clock::start();
     if ctx.scale != Scale::Full {
         match h.mode {
             Mode::Classic => classic_scaled(ctx, &mut out, &mut streams[0], &mut rng, mbw, mbh),
@@ -311,21 +313,28 @@ pub fn decode_tile(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileOutput {
                         noise_block::<64>(&tables::NOISE_LUMA_V1, &bytes[32..64], amps, false, 5);
                     let mut bc =
                         noise_block::<64>(&tables::NOISE_CHROMA_V1, &bytes[64..80], amps, true, 4);
-                    let yo = (8 * my) * width + 16 * mx;
+                    clock.lap(Stage::Noise);
+                    // Every block is decoded before any is transformed: the
+                    // transform reads nothing the decoding writes, and the
+                    // order lets the bench clock time the two apart.
                     py = decode_block_v1(&mut ba, ql, r, &tables::SCAN_LUMA_V1, py, false);
-                    idct::luma8x8_v1(&ba, &mut out.luma[yo..], width);
                     py = decode_block_v1(&mut bb, ql, r, &tables::SCAN_LUMA_V1, py, false);
-                    idct::luma8x8_v1(&bb, &mut out.luma[yo + 8..], width);
                     pc0 = decode_block_v1(&mut bc, qc, r, &tables::SCAN_CHROMA_V1, pc0, false);
                     pc1 = decode_block_v1(&mut bc, qc, r, &tables::SCAN_CHROMA_V1, pc1, true);
+                    clock.lap(Stage::Entropy);
+                    let yo = (8 * my) * width + 16 * mx;
+                    idct::luma8x8_v1(&ba, &mut out.luma[yo..], width);
+                    idct::luma8x8_v1(&bb, &mut out.luma[yo + 8..], width);
                     let co = (4 * my) * cs + 8 * mx;
                     let (c0, c1) = out.chroma.split_at_mut(1);
                     idct::chroma8x4x2_v1(&bc, &mut c0[0][co..], &mut c1[0][co..], cs);
+                    clock.lap(Stage::Transform);
                     if pc1 == FAILED {
                         out.complete = false;
                         break 'rows;
                     }
                     out.side[my * mbw + mx] = r.read(8) as u8;
+                    clock.lap(Stage::Entropy);
                 }
             }
         }
@@ -372,7 +381,7 @@ pub fn decode_tile(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileOutput {
                         true,
                         4,
                     );
-                    let yo = (8 * my) * width + 16 * mx;
+                    clock.lap(Stage::Noise);
                     py = decode_block_banded(
                         &mut ba,
                         &q.luma,
@@ -384,7 +393,6 @@ pub fn decode_tile(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileOutput {
                         py,
                         four,
                     );
-                    idct::luma8x8_v5(&ba, &rs, &cs8, &mut out.luma[yo..], width);
                     py = decode_block_banded(
                         &mut bb,
                         &q.luma,
@@ -396,7 +404,6 @@ pub fn decode_tile(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileOutput {
                         py,
                         four,
                     );
-                    idct::luma8x8_v5(&bb, &rs, &cs8, &mut out.luma[yo + 8..], width);
                     pc0 = decode_block_banded(
                         &mut c0b,
                         &q.chroma,
@@ -419,14 +426,20 @@ pub fn decode_tile(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileOutput {
                         pc1,
                         four,
                     );
+                    clock.lap(Stage::Entropy);
+                    let yo = (8 * my) * width + 16 * mx;
+                    idct::luma8x8_v5(&ba, &rs, &cs8, &mut out.luma[yo..], width);
+                    idct::luma8x8_v5(&bb, &rs, &cs8, &mut out.luma[yo + 8..], width);
                     let co = (4 * my) * cs + 8 * mx;
                     idct::chroma8x4_v5(&c0b, &s8, &t4, &mut out.chroma[0][co..], cs);
                     idct::chroma8x4_v5(&c1b, &s8, &t4, &mut out.chroma[1][co..], cs);
+                    clock.lap(Stage::Transform);
                     if py == FAILED || pc1 == FAILED {
                         out.complete = false;
                         break 'rows;
                     }
                     out.side[my * mbw + mx] = streams[cur].read(8) as u8;
+                    clock.lap(Stage::Entropy);
                 }
             }
         }
@@ -457,7 +470,7 @@ pub fn decode_tile(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileOutput {
                         true,
                         4,
                     );
-                    let yo = (12 * my) * width + 24 * mx;
+                    clock.lap(Stage::Noise);
                     py = decode_block_banded(
                         &mut ba,
                         &q.luma,
@@ -469,7 +482,6 @@ pub fn decode_tile(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileOutput {
                         py,
                         false,
                     );
-                    idct::luma12x12(&ba, hs, vs, &mut out.luma[yo..], width);
                     py = decode_block_banded(
                         &mut bb,
                         &q.luma,
@@ -481,8 +493,6 @@ pub fn decode_tile(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileOutput {
                         py,
                         false,
                     );
-                    idct::luma12x12(&bb, hs, vs, &mut out.luma[yo + 12..], width);
-                    let co = (6 * my) * cs + 12 * mx;
                     pc0 = decode_block_banded(
                         &mut c0b,
                         &q.chroma,
@@ -494,7 +504,6 @@ pub fn decode_tile(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileOutput {
                         pc0,
                         false,
                     );
-                    idct::chroma12x6(&c0b, ch, cv, &mut out.chroma[0][co..], cs);
                     pc1 = decode_block_banded(
                         &mut c1b,
                         &q.chroma,
@@ -506,7 +515,14 @@ pub fn decode_tile(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileOutput {
                         pc1,
                         false,
                     );
+                    clock.lap(Stage::Entropy);
+                    let yo = (12 * my) * width + 24 * mx;
+                    idct::luma12x12(&ba, hs, vs, &mut out.luma[yo..], width);
+                    idct::luma12x12(&bb, hs, vs, &mut out.luma[yo + 12..], width);
+                    let co = (6 * my) * cs + 12 * mx;
+                    idct::chroma12x6(&c0b, ch, cv, &mut out.chroma[0][co..], cs);
                     idct::chroma12x6(&c1b, ch, cv, &mut out.chroma[1][co..], cs);
+                    clock.lap(Stage::Transform);
                     if pc1 == FAILED {
                         out.complete = false;
                         break 'rows;
@@ -517,6 +533,7 @@ pub fn decode_tile(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileOutput {
                         out.side[i] = v as u8;
                         out.side[i + 1] = (v >> 8) as u8;
                     }
+                    clock.lap(Stage::Entropy);
                 }
             }
         }
@@ -536,6 +553,7 @@ pub fn decode_tile(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileOutput {
     } else {
         deblock::tile_16x8(&mut plane, &side, &ctx.weights, 0, 0, mbw, mbh);
     }
+    clock.lap(Stage::TileDeblock);
     out
 }
 

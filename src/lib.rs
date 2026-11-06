@@ -38,6 +38,11 @@ pub mod error;
 pub mod header;
 pub mod idct;
 pub mod noise;
+#[cfg(feature = "bench")]
+pub mod profile;
+#[cfg(not(feature = "bench"))]
+#[allow(dead_code)]
+mod profile;
 pub mod quant;
 pub mod reconstruct;
 pub mod scale;

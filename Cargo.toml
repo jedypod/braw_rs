@@ -14,6 +14,8 @@ publish = false
 default = ["parallel"]
 # Decode tiles and process rows on a rayon thread pool.
 parallel = ["dep:rayon"]
+# Time each stage of the frame decode (`profile`), for the bench example.
+bench = []
 
 [dependencies]
 rayon = { version = "1.10", optional = true }

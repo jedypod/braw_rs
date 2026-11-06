@@ -302,11 +302,13 @@ pub fn deblock(frame: &mut Frame) {
         mbs_x: h.mbs_x() as usize,
         bytes_per_mb: h.side_bytes(),
     };
+    let mut clock = crate::profile::Clock::start();
     if frame.scale == Scale::Full {
         deblock::frame(&mut plane, &codes, &weights, h);
     } else {
         deblock::frame_large(&mut plane, &codes, &weights, h, 16);
     }
+    clock.lap(crate::profile::Stage::FrameDeblock);
     frame.deblocked = true;
 }
 
