@@ -311,57 +311,65 @@ fn upsample_guided(
 // ---------------------------------------------------------------- colour ratio
 
 /// Colour-ratio interpolation: `yw` is the full-resolution luma weight,
-/// `cs` the chroma values at native sites (zero elsewhere), `ys` the luma
-/// weights at native sites (zero elsewhere). Missing neighbours count as zero.
-/// `cols_first` sums the luma weights of a diagonal position in the order
-/// top-left, bottom-left, top-right, bottom-right instead of top-left,
-/// top-right, bottom-left, bottom-right.
+/// `cs` the half-size (`hw` x `hh`) chroma whose sample `(k, m)` sits at
+/// luma position `(2k + site.1, 2m + site.0)`. Every neighbour read is a
+/// native site; missing neighbours (outside the picture, or past the
+/// half-size plane) count as zero and are still added, so the sums keep
+/// their operation order. `cols_first` sums the luma weights of a diagonal
+/// position in the order top-left, bottom-left, top-right, bottom-right
+/// instead of top-left, top-right, bottom-left, bottom-right.
 fn upsample_ratio(
     yw: &PlaneF,
-    cs: &PlaneF,
-    ys: &PlaneF,
+    cs: &[f32],
+    (hw, hh): (usize, usize),
     site: (usize, usize),
     cols_first: bool,
     out: &mut PlaneF,
 ) {
     let (w, h) = (yw.width, yw.height);
-    let get = |p: &PlaneF, x: isize, r: isize| -> f32 {
-        if x < 0 || r < 0 || x >= w as isize || r >= h as isize {
-            0.0
+    let (sr, sc) = (site.0 as isize, site.1 as isize);
+    let inside = |x: isize, r: isize| x >= 0 && r >= 0 && x < w as isize && r < h as isize;
+    // chroma at the native site (x, r)
+    let c = |x: isize, r: isize| -> f32 {
+        if !inside(x, r) {
+            return 0.0;
+        }
+        let (k, m) = (((x - sc) / 2) as usize, ((r - sr) / 2) as usize);
+        if k < hw && m < hh {
+            cs[m * hw + k]
         } else {
-            p.at(x as usize, r as usize)
+            0.0
+        }
+    };
+    // luma weight at the native site (x, r)
+    let y = |x: isize, r: isize| -> f32 {
+        if inside(x, r) {
+            yw.at(x as usize, r as usize)
+        } else {
+            0.0
         }
     };
     rows(out, |r, row| {
         let r = r as isize;
-        let dr = (r - site.0 as isize).rem_euclid(2);
+        let dr = (r - sr).rem_euclid(2);
         for x in 0..w as isize {
-            let dc = (x - site.1 as isize).rem_euclid(2);
+            let dc = (x - sc).rem_euclid(2);
             let v = match (dr, dc) {
-                (0, 0) => cs.at(x as usize, r as usize),
+                (0, 0) => c(x, r),
                 (0, _) => {
-                    yw.at(x as usize, r as usize) * (get(cs, x - 1, r) + get(cs, x + 1, r))
-                        / (get(ys, x - 1, r) + get(ys, x + 1, r))
+                    yw.at(x as usize, r as usize) * (c(x - 1, r) + c(x + 1, r))
+                        / (y(x - 1, r) + y(x + 1, r))
                 }
                 (_, 0) => {
-                    yw.at(x as usize, r as usize) * (get(cs, x, r - 1) + get(cs, x, r + 1))
-                        / (get(ys, x, r - 1) + get(ys, x, r + 1))
+                    yw.at(x as usize, r as usize) * (c(x, r - 1) + c(x, r + 1))
+                        / (y(x, r - 1) + y(x, r + 1))
                 }
                 _ => {
-                    let n = get(cs, x - 1, r - 1)
-                        + get(cs, x + 1, r - 1)
-                        + get(cs, x - 1, r + 1)
-                        + get(cs, x + 1, r + 1);
+                    let n = c(x - 1, r - 1) + c(x + 1, r - 1) + c(x - 1, r + 1) + c(x + 1, r + 1);
                     let d = if cols_first {
-                        get(ys, x - 1, r - 1)
-                            + get(ys, x - 1, r + 1)
-                            + get(ys, x + 1, r - 1)
-                            + get(ys, x + 1, r + 1)
+                        y(x - 1, r - 1) + y(x - 1, r + 1) + y(x + 1, r - 1) + y(x + 1, r + 1)
                     } else {
-                        get(ys, x - 1, r - 1)
-                            + get(ys, x + 1, r - 1)
-                            + get(ys, x - 1, r + 1)
-                            + get(ys, x + 1, r + 1)
+                        y(x - 1, r - 1) + y(x + 1, r - 1) + y(x - 1, r + 1) + y(x + 1, r + 1)
                     };
                     yw.at(x as usize, r as usize) * n / d
                 }
@@ -369,19 +377,6 @@ fn upsample_ratio(
             row[x as usize] = v;
         }
     });
-}
-
-fn scatter(src: &[f32], hw: usize, hh: usize, w: usize, h: usize, site: (usize, usize)) -> PlaneF {
-    let mut p = PlaneF::new(w, h);
-    for m in 0..hh {
-        for k in 0..hw {
-            let (r, x) = (2 * m + site.0, 2 * k + site.1);
-            if r < h && x < w {
-                p.data[r * w + x] = src[m * hw + k];
-            }
-        }
-    }
-    p
 }
 
 // ---------------------------------------------------------------- lattice
@@ -1107,6 +1102,8 @@ pub fn reconstruct_desqueezed(
     ))
 }
 
+/// Colour-ratio interpolation of both half-size planes `cs0`, `cs1`
+/// (`hw` x `hh`) to full size, with native sites `s0` and `s1`.
 #[allow(clippy::too_many_arguments)]
 fn ratio_planes(
     yw: &PlaneF,
@@ -1120,23 +1117,8 @@ fn ratio_planes(
     c1: &mut PlaneF,
     cols_first: [bool; 2],
 ) {
-    let (w, h) = (yw.width, yw.height);
-    let sc0 = scatter(cs0, hw, hh, w, h, s0);
-    let sc1 = scatter(cs1, hw, hh, w, h, s1);
-    let ys0 = scatter_from(yw, s0);
-    let ys1 = scatter_from(yw, s1);
-    upsample_ratio(yw, &sc0, &ys0, s0, cols_first[0], c0);
-    upsample_ratio(yw, &sc1, &ys1, s1, cols_first[1], c1);
-}
-
-fn scatter_from(yw: &PlaneF, site: (usize, usize)) -> PlaneF {
-    let mut p = PlaneF::new(yw.width, yw.height);
-    for r in (site.0..yw.height).step_by(2) {
-        for x in (site.1..yw.width).step_by(2) {
-            p.data[r * yw.width + x] = yw.at(x, r);
-        }
-    }
-    p
+    upsample_ratio(yw, cs0, (hw, hh), s0, cols_first[0], c0);
+    upsample_ratio(yw, cs1, (hw, hh), s1, cols_first[1], c1);
 }
 
 #[cfg(test)]
