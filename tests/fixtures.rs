@@ -182,6 +182,9 @@ fn coefficients_transform_to_the_decoded_frame() {
         assert_eq!(frame.incomplete_tiles, once.incomplete_tiles, "{name}");
         assert_eq!(c.incomplete_tiles, once.incomplete_tiles, "{name}");
         let raw = braw_rs::decode_frame_with(&sample, Scale::Full, &off).unwrap();
-        assert!(transform_with(&c, &off).luma == raw.luma, "{name}: undeblocked luma");
+        assert!(
+            transform_with(&c, &off).luma == raw.luma,
+            "{name}: undeblocked luma"
+        );
     }
 }
