@@ -4,9 +4,10 @@
 //! intra-coded picture per frame. This crate reads the container
 //! ([`container`]), decodes a picture into its coded planes ([`decode_frame`]:
 //! a 12-bit luma plane and two half-size chroma difference planes), rebuilds
-//! full-resolution camera RGB from them ([`reconstruct`]) and provides the
-//! colour transforms needed to display the result ([`color`]), either in one
-//! pass or one stage at a time (white balance, camera to XYZ or output gamut,
+//! full-resolution camera RGB from them ([`reconstruct`], or one step at a
+//! time: [`reconstruct::interpolate`] to full-size [`Planes`], then
+//! [`reconstruct::convert`]) and provides the colour transforms needed to
+//! display the result ([`color`]), either in one pass or one stage at a time (white balance, camera to XYZ or output gamut,
 //! saturation soft clip, transfer function; see [`color::Pipeline`]).
 //!
 //! Frames can be decoded at a half, quarter or eighth of their size
@@ -51,7 +52,7 @@ pub use decoder::{
 pub use error::{Error, Result};
 pub use header::{FrameHeader, Mode};
 pub use reconstruct::{
-    CameraParams, Desqueeze, Rgb, reconstruct as reconstruct_rgb, reconstruct_desqueezed,
+    CameraParams, Desqueeze, Planes, Rgb, reconstruct as reconstruct_rgb, reconstruct_desqueezed,
 };
 pub use scale::Scale;
 

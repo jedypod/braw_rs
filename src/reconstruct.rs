@@ -169,24 +169,31 @@ pub fn phase_sites(phase: u8) -> ((usize, usize), (usize, usize)) {
     }
 }
 
-/// A full-resolution plane of `f32`.
-struct PlaneF {
-    w: usize,
-    h: usize,
-    d: Vec<f32>,
+/// A plane of `f32` samples, row-major and tightly packed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlaneF {
+    /// Width in samples.
+    pub width: usize,
+    /// Height in samples.
+    pub height: usize,
+    /// `width * height` samples.
+    pub data: Vec<f32>,
 }
 
 impl PlaneF {
-    fn new(w: usize, h: usize) -> Self {
+    /// A plane of zeros.
+    pub fn new(width: usize, height: usize) -> Self {
         PlaneF {
-            w,
-            h,
-            d: vec![0.0; w * h],
+            width,
+            height,
+            data: vec![0.0; width * height],
         }
     }
+
+    /// The sample at `(x, y)`.
     #[inline]
-    fn at(&self, x: usize, y: usize) -> f32 {
-        self.d[y * self.w + x]
+    pub fn at(&self, x: usize, y: usize) -> f32 {
+        self.data[y * self.width + x]
     }
 }
 
@@ -211,17 +218,17 @@ fn guided_part(cf: i32, cs: i32, yf: i32, y: i32, ys: i32, thr: i32) -> i32 {
 
 /// Run `f(row, out_row)` over the rows of a plane, in parallel when enabled.
 fn rows<F: Fn(usize, &mut [f32]) + Sync>(out: &mut PlaneF, f: F) {
-    let w = out.w;
+    let w = out.width;
     #[cfg(feature = "parallel")]
     {
         use rayon::prelude::*;
-        out.d
+        out.data
             .par_chunks_mut(w)
             .enumerate()
             .for_each(|(r, row)| f(r, row));
     }
     #[cfg(not(feature = "parallel"))]
-    out.d
+    out.data
         .chunks_mut(w)
         .enumerate()
         .for_each(|(r, row)| f(r, row));
@@ -317,7 +324,7 @@ fn upsample_ratio(
     cols_first: bool,
     out: &mut PlaneF,
 ) {
-    let (w, h) = (yw.w, yw.h);
+    let (w, h) = (yw.width, yw.height);
     let get = |p: &PlaneF, x: isize, r: isize| -> f32 {
         if x < 0 || r < 0 || x >= w as isize || r >= h as isize {
             0.0
@@ -370,7 +377,7 @@ fn scatter(src: &[f32], hw: usize, hh: usize, w: usize, h: usize, site: (usize, 
         for k in 0..hw {
             let (r, x) = (2 * m + site.0, 2 * k + site.1);
             if r < h && x < w {
-                p.d[r * w + x] = src[m * hw + k];
+                p.data[r * w + x] = src[m * hw + k];
             }
         }
     }
@@ -394,7 +401,7 @@ fn axis(n: usize, c: f64) -> Vec<(isize, f64, f64)> {
 /// `(2i + cy, 2j + cx)` in luma samples. Weights and sums in double
 /// precision.
 fn upsample_lattice(yw: &PlaneF, c: &[f32], centre: (f64, f64), out: &mut PlaneF) {
-    let (w, h) = (yw.w, yw.h);
+    let (w, h) = (yw.width, yw.height);
     let (hw, hh) = (w / 2, h / 2);
     let (cy, cx) = centre;
     // luma weight at the chroma sample centres
@@ -455,13 +462,50 @@ pub fn lattice_centres(frame: &Frame, p: &CameraParams) -> [(f64, f64); 2] {
     ]
 }
 
-/// Full-size luma and colour-difference planes ready for the per-pixel
-/// conversion, plus whether they are linear.
-struct Planes {
-    yk: PlaneF,
-    c0: PlaneF,
-    c1: PlaneF,
-    linear: bool,
+/// The interpolated stage: luma and both colour differences at the full
+/// size of the decoded picture, ready for the per-pixel conversion to RGB
+/// ([`convert`]). Made by [`interpolate`].
+///
+/// What the samples hold depends on the chroma method of the
+/// [`CameraParams`] they were made with ([`Planes::linear`] tells the two
+/// cases apart):
+///
+/// - [`ChromaMethod::LumaGuided`] and [`ChromaMethod::Ratio`] (and every
+///   classic-layout frame decoded at a reduced scale): code values. `luma`
+///   holds the 12-bit luma codes (`0..=4095`), `c0` and `c1` the signed
+///   colour differences on the same code scale, zero for a neutral sample.
+/// - [`ChromaMethod::RatioLinear`] and [`ChromaMethod::Lattice`]: linear
+///   light on the 16-bit scale. `luma` is the companding curve of the luma
+///   code ([`Decompand::eval`], black at [`CameraParams::black`]); `c0` and
+///   `c1` are the colour differences linearised about
+///   [`CameraParams::chroma_zero`] (`sign(c) * 0.5 * (curve(threshold +
+///   4|c|) - chroma_zero)`), zero for a neutral sample.
+///
+/// In both cases the luma is stored as it is: [`CameraParams::chroma_offset`]
+/// and [`CameraParams::chroma_floor`] only shape the interpolation weights
+/// and are not applied to `luma`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Planes {
+    /// Luma, one sample per pixel of the decoded picture.
+    pub luma: PlaneF,
+    /// First colour difference, at the luma size.
+    pub c0: PlaneF,
+    /// Second colour difference, at the luma size.
+    pub c1: PlaneF,
+    /// Whether the planes are linear light (`true`) or code values.
+    pub linear: bool,
+}
+
+impl Planes {
+    /// Width of the planes, the width of the decoded picture.
+    pub fn width(&self) -> usize {
+        self.luma.width
+    }
+
+    /// Height of the planes, the height of the decoded picture.
+    pub fn height(&self) -> usize {
+        self.luma.height
+    }
 }
 
 /// Linear luma and its weight `max(Y - offset, floor)` for the linear methods.
@@ -471,8 +515,8 @@ fn linear_luma(frame: &Frame, p: &CameraParams) -> (PlaneF, PlaneF) {
     let mut yw = PlaneF::new(w, h);
     for (i, &y) in frame.luma.iter().enumerate() {
         let yl = p.decompand.eval(y as f32);
-        yk.d[i] = yl;
-        yw.d[i] = (yl - p.chroma_offset).max(p.chroma_floor);
+        yk.data[i] = yl;
+        yw.data[i] = (yl - p.chroma_offset).max(p.chroma_floor);
     }
     (yk, yw)
 }
@@ -481,7 +525,16 @@ fn reduced_size_chroma(frame: &Frame) -> bool {
     (frame.chroma_width, frame.chroma_height) == (frame.width(), frame.height())
 }
 
-fn planes(frame: &Frame, p: &CameraParams) -> Result<Planes> {
+/// Bring the colour differences of `frame` to full resolution with the
+/// method of `p` and return the luma and colour-difference planes before
+/// the conversion to RGB (see [`Planes`] for what they hold).
+///
+/// Full-scale frames use the method of `p`. Reduced frames of the classic
+/// layout carry colour differences at the luma size, which are used as
+/// they are; reduced frames of the colour-ratio cameras are interpolated on
+/// a lattice, like the four-colour cameras (`docs/format.md` section 10.5).
+/// [`reconstruct`] is this followed by [`convert`].
+pub fn interpolate(frame: &Frame, p: &CameraParams) -> Result<Planes> {
     let (w, h) = (frame.width(), frame.height());
     let (hw, hh) = (w / 2, h / 2);
     let mut yk = PlaneF::new(w, h);
@@ -496,16 +549,21 @@ fn planes(frame: &Frame, p: &CameraParams) -> Result<Planes> {
                 "full-size chroma planes with a linear-light method",
             ));
         }
-        for (d, &y) in yk.d.iter_mut().zip(&frame.luma) {
+        for (d, &y) in yk.data.iter_mut().zip(&frame.luma) {
             *d = y as f32;
         }
-        for (d, &v) in c0.d.iter_mut().zip(&frame.chroma[0]) {
+        for (d, &v) in c0.data.iter_mut().zip(&frame.chroma[0]) {
             *d = v as f32;
         }
-        for (d, &v) in c1.d.iter_mut().zip(&frame.chroma[1]) {
+        for (d, &v) in c1.data.iter_mut().zip(&frame.chroma[1]) {
             *d = v as f32;
         }
-        return Ok(Planes { yk, c0, c1, linear });
+        return Ok(Planes {
+            luma: yk,
+            c0,
+            c1,
+            linear,
+        });
     }
     if (frame.chroma_width, frame.chroma_height) != (hw, hh) {
         return Err(Error::InvalidArgument(
@@ -516,7 +574,7 @@ fn planes(frame: &Frame, p: &CameraParams) -> Result<Planes> {
     let (s0, s1) = phase_sites(p.phase);
     match (p.method, reduced) {
         (ChromaMethod::LumaGuided, false) => {
-            for (d, &y) in yk.d.iter_mut().zip(&frame.luma) {
+            for (d, &y) in yk.data.iter_mut().zip(&frame.luma) {
                 *d = y as f32;
             }
             upsample_guided(
@@ -547,8 +605,8 @@ fn planes(frame: &Frame, p: &CameraParams) -> Result<Planes> {
             let mut yw = PlaneF::new(w, h);
             let (off, flo) = (p.chroma_offset as i32, p.chroma_floor as i32);
             for (i, &y) in frame.luma.iter().enumerate() {
-                yk.d[i] = y as f32;
-                yw.d[i] = (y as i32 - off).max(flo) as f32;
+                yk.data[i] = y as f32;
+                yw.data[i] = (y as i32 - off).max(flo) as f32;
             }
             let cs0: Vec<f32> = frame.chroma[0].iter().map(|&v| v as f32).collect();
             let cs1: Vec<f32> = frame.chroma[1].iter().map(|&v| v as f32).collect();
@@ -579,8 +637,8 @@ fn planes(frame: &Frame, p: &CameraParams) -> Result<Planes> {
             let (yw, cs0, cs1): (PlaneF, Vec<f32>, Vec<f32>) = if method == ChromaMethod::Ratio {
                 let mut yw = PlaneF::new(w, h);
                 for (i, &y) in frame.luma.iter().enumerate() {
-                    yk.d[i] = y as f32;
-                    yw.d[i] = (y as f32 - p.chroma_offset).max(p.chroma_floor);
+                    yk.data[i] = y as f32;
+                    yw.data[i] = (y as f32 - p.chroma_offset).max(p.chroma_floor);
                 }
                 (
                     yw,
@@ -606,12 +664,17 @@ fn planes(frame: &Frame, p: &CameraParams) -> Result<Planes> {
             upsample_lattice(&yw, &cs1, k1, &mut c1);
         }
     }
-    Ok(Planes { yk, c0, c1, linear })
+    Ok(Planes {
+        luma: yk,
+        c0,
+        c1,
+        linear,
+    })
 }
 
 /// Per-pixel conversion of full-size planes to linear RGB: `yk`, `c0`, `c1`
 /// return the luma and colour differences of output pixel `(xi, ri)`.
-fn convert<Fy, F0, F1>(
+fn convert_with<Fy, F0, F1>(
     p: &CameraParams,
     linear: bool,
     width: usize,
@@ -667,34 +730,47 @@ where
     }
 }
 
-fn check_crop(frame: &Frame, crop: Rect) -> Result<()> {
-    let (w, h) = (frame.width(), frame.height());
+fn check_crop(w: usize, h: usize, crop: Rect) -> Result<()> {
     if crop.x + crop.width > w || crop.y + crop.height > h || crop.width == 0 || crop.height == 0 {
         return Err(Error::InvalidArgument("crop outside the coded picture"));
     }
     Ok(())
 }
 
-/// Reconstruct linear camera RGB for the rectangle `crop` of the decoded
-/// picture, at the scale the frame was decoded at (`crop` in samples of that
-/// scale, see [`crate::Scale::apply`]).
+/// Convert the rectangle `crop` of interpolated planes to linear camera
+/// RGB: `R = Y + b*C0 + a*C1`, `G = Y + b*C0 + b*C1`, `B = Y + a*C0 + b*C1`
+/// with `(a, b)` = [`CameraParams::ycc`], after the shadow chroma stage of
+/// four-colour sensors, clamped to `[0, code_max]`; code-value planes are
+/// then linearised with the companding curve.
 ///
-/// Full-scale frames use the method of `p`. Reduced frames of the classic
-/// layout carry colour differences at the luma size and need no
-/// interpolation; reduced frames of the colour-ratio cameras are interpolated
-/// on a lattice, like the four-colour cameras (`docs/format.md` section 10.5).
-pub fn reconstruct(frame: &Frame, p: &CameraParams, crop: Rect) -> Result<Rgb> {
-    check_crop(frame, crop)?;
-    let pl = planes(frame, p)?;
-    Ok(convert(
+/// `p` must be the parameters the planes were interpolated with.
+pub fn convert(planes: &Planes, p: &CameraParams, crop: Rect) -> Result<Rgb> {
+    check_crop(planes.width(), planes.height(), crop)?;
+    let pl = planes;
+    Ok(convert_with(
         p,
         pl.linear,
         crop.width,
         crop.height,
-        |x, r| pl.yk.at(crop.x + x, crop.y + r),
+        |x, r| pl.luma.at(crop.x + x, crop.y + r),
         |x, r| pl.c0.at(crop.x + x, crop.y + r),
         |x, r| pl.c1.at(crop.x + x, crop.y + r),
     ))
+}
+
+/// Reconstruct linear camera RGB for the rectangle `crop` of the decoded
+/// picture, at the scale the frame was decoded at (`crop` in samples of that
+/// scale, see [`crate::Scale::apply`]).
+///
+/// This is [`interpolate`] followed by [`convert`]; call those to look at
+/// the interpolated planes in between. Full-scale frames use the method of
+/// `p`. Reduced frames of the classic layout carry colour differences at
+/// the luma size and need no interpolation; reduced frames of the
+/// colour-ratio cameras are interpolated on a lattice, like the four-colour
+/// cameras (`docs/format.md` section 10.5).
+pub fn reconstruct(frame: &Frame, p: &CameraParams, crop: Rect) -> Result<Rgb> {
+    check_crop(frame.width(), frame.height(), crop)?;
+    convert(&interpolate(frame, p)?, p, crop)
 }
 
 // ---------------------------------------------------------------- anamorphic desqueeze
@@ -949,7 +1025,7 @@ pub fn reconstruct_desqueezed(
     d: Desqueeze,
 ) -> Result<Rgb> {
     let Desqueeze::TwoToOne = d;
-    check_crop(frame, crop)?;
+    check_crop(frame.width(), frame.height(), crop)?;
     if !matches!(p.method, ChromaMethod::Ratio | ChromaMethod::RatioLinear) {
         return Err(Error::InvalidArgument(
             "desqueeze is defined for the colour-ratio methods only",
@@ -960,7 +1036,8 @@ pub fn reconstruct_desqueezed(
     // Full-size planes as 16-bit integers: luma codes (or linear luma),
     // colour differences rounded half to even.
     let q16 = |pf: &PlaneF, lo: f32, hi: f32| -> Vec<f32> {
-        pf.d.iter()
+        pf.data
+            .iter()
             .map(|&v| v.round_ties_even().clamp(lo, hi))
             .collect()
     };
@@ -973,9 +1050,9 @@ pub fn reconstruct_desqueezed(
                 q16(&c1, -32768.0, 32767.0),
             )
         } else if frame.scale == crate::scale::Scale::Full {
-            let pl = planes(frame, p)?;
+            let pl = interpolate(frame, p)?;
             (
-                q16(&pl.yk, 0.0, 65535.0),
+                q16(&pl.luma, 0.0, 65535.0),
                 q16(&pl.c0, -32768.0, 32767.0),
                 q16(&pl.c1, -32768.0, 32767.0),
             )
@@ -1011,7 +1088,7 @@ pub fn reconstruct_desqueezed(
         let mut out = PlaneF::new(crop.width, rows);
         for r in 0..rows {
             for x in 0..crop.width {
-                out.d[r * crop.width + x] = desqueeze_row(plane, crop.x + x, r, y0, y1, lo, hi);
+                out.data[r * crop.width + x] = desqueeze_row(plane, crop.x + x, r, y0, y1, lo, hi);
             }
         }
         out
@@ -1019,7 +1096,7 @@ pub fn reconstruct_desqueezed(
     let fy = filt(&|r, x| ly[r * w + x], 0.0, 65535.0);
     let l0 = filt(&|r, x| c0[r * w + x], -32768.0, 32767.0);
     let l1 = filt(&|r, x| c1[r * w + x], -32768.0, 32767.0);
-    Ok(convert(
+    Ok(convert_with(
         p,
         linear,
         crop.width,
@@ -1043,7 +1120,7 @@ fn ratio_planes(
     c1: &mut PlaneF,
     cols_first: [bool; 2],
 ) {
-    let (w, h) = (yw.w, yw.h);
+    let (w, h) = (yw.width, yw.height);
     let sc0 = scatter(cs0, hw, hh, w, h, s0);
     let sc1 = scatter(cs1, hw, hh, w, h, s1);
     let ys0 = scatter_from(yw, s0);
@@ -1053,10 +1130,10 @@ fn ratio_planes(
 }
 
 fn scatter_from(yw: &PlaneF, site: (usize, usize)) -> PlaneF {
-    let mut p = PlaneF::new(yw.w, yw.h);
-    for r in (site.0..yw.h).step_by(2) {
-        for x in (site.1..yw.w).step_by(2) {
-            p.d[r * yw.w + x] = yw.at(x, r);
+    let mut p = PlaneF::new(yw.width, yw.height);
+    for r in (site.0..yw.height).step_by(2) {
+        for x in (site.1..yw.width).step_by(2) {
+            p.data[r * yw.width + x] = yw.at(x, r);
         }
     }
     p
