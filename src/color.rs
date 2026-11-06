@@ -324,19 +324,19 @@ impl Transfer {
             Transfer::Linear => x,
             Transfer::FilmGen5 => film_gen5(x),
             Transfer::Rec709 => {
-                if x < 0.018 {
-                    4.5 * x
+                if x < REC709_CUT {
+                    REC709_SLOPE * x
                 } else {
-                    1.099 * x.max(0.0).powf(0.45) - 0.099
+                    REC709_GAIN * x.max(0.0).powf(REC709_POWER) - REC709_OFFSET
                 }
             }
-            Transfer::Bt1886 => x.clamp(0.0, 1.0).powf(1.0 / 2.4),
+            Transfer::Bt1886 => x.clamp(0.0, 1.0).powf(INV_GAMMA),
             Transfer::Srgb => {
                 let x = x.clamp(0.0, 1.0);
-                if x <= 0.0031308 {
-                    12.92 * x
+                if x <= SRGB_CUT {
+                    SRGB_SLOPE * x
                 } else {
-                    1.055 * x.powf(1.0 / 2.4) - 0.055
+                    SRGB_GAIN * x.powf(INV_GAMMA) - SRGB_OFFSET
                 }
             }
         }
@@ -367,17 +367,31 @@ impl Transfer {
     }
 }
 
+// The constants of the transfer functions, shared with the GPU shader.
+pub(crate) const REC709_CUT: f32 = 0.018;
+pub(crate) const REC709_SLOPE: f32 = 4.5;
+pub(crate) const REC709_GAIN: f32 = 1.099;
+pub(crate) const REC709_POWER: f32 = 0.45;
+pub(crate) const REC709_OFFSET: f32 = 0.099;
+pub(crate) const INV_GAMMA: f32 = 1.0 / 2.4;
+pub(crate) const SRGB_CUT: f32 = 0.0031308;
+pub(crate) const SRGB_SLOPE: f32 = 12.92;
+pub(crate) const SRGB_GAIN: f32 = 1.055;
+pub(crate) const SRGB_OFFSET: f32 = 0.055;
+/// Lower bound of the soft clip's channel sum.
+pub(crate) const SOFT_CLIP_SUM_FLOOR: f32 = 1e-4;
+
 #[allow(clippy::excessive_precision)]
-const FILM5_A: f32 = 0.08692876065491224;
+pub(crate) const FILM5_A: f32 = 0.08692876065491224;
 #[allow(clippy::excessive_precision)]
-const FILM5_B: f32 = 0.005494072432257808;
+pub(crate) const FILM5_B: f32 = 0.005494072432257808;
 #[allow(clippy::excessive_precision)]
-const FILM5_C: f32 = 0.5300133392291939;
+pub(crate) const FILM5_C: f32 = 0.5300133392291939;
 #[allow(clippy::excessive_precision)]
-const FILM5_D: f32 = 8.283605932402494;
+pub(crate) const FILM5_D: f32 = 8.283605932402494;
 #[allow(clippy::excessive_precision)]
-const FILM5_E: f32 = 0.09246575342465753;
-const FILM5_CUT: f32 = 0.005;
+pub(crate) const FILM5_E: f32 = 0.09246575342465753;
+pub(crate) const FILM5_CUT: f32 = 0.005;
 
 /// Blackmagic Film generation 5 encoding of linear light.
 pub fn film_gen5(x: f32) -> f32 {
@@ -467,7 +481,7 @@ impl SoftClipF32 {
     pub fn apply(&self, c: [f32; 3], black: f32) -> [f32; 3] {
         let c3 = mat3_apply_f32(&self.desaturate, c);
         let d = [c[0] - black, c[1] - black, c[2] - black];
-        let sum = (d[0] + d[1] + d[2]).max(1e-4);
+        let sum = (d[0] + d[1] + d[2]).max(SOFT_CLIP_SUM_FLOOR);
         let mx = d[0].max(d[1]).max(d[2]);
         let mn = d[0].min(d[1]).min(d[2]);
         let s = 0.5 * ((sum + mx) - 4.0 * mn) / sum;
