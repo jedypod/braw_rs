@@ -10,13 +10,39 @@ has been seen in the wild.
 
 ```rust
 let mut clip = braw_rs::Clip::open("clip.braw")?;
+let camera = braw_rs::Camera::from_metadata(clip.metadata());   // looked up once
 let sample = clip.read_frame(0)?;
 let frame = braw_rs::decode_frame(&sample)?;      // 12-bit luma + two chroma planes
-let meta = clip.metadata();
-let camera = meta.camera_type().unwrap_or_default();
-let params = braw_rs::camera::params(camera, frame.header.mode).unwrap();
+let mode = frame.header.mode;
+let params = camera.params(mode).unwrap();
+let crop = clip.metadata().crop_rect(mode, frame.scale).unwrap_or(frame.rect());
 let rgb = braw_rs::reconstruct_rgb(&frame, &params, crop)?;   // linear camera RGB, f32
 ```
+
+Every state of the image is a value you can stop at:
+
+| Stage | Type | Produced by |
+| --- | --- | --- |
+| Frame sample | `Vec<u8>` | `Clip::read_frame`, `container::read_sample` |
+| Coded planes before deblocking | `Frame` | `decode_frame_with` with `DecodeOptions { deblock: false }` |
+| Coded planes | `Frame` | `decode_frame`, `decode_frame_scaled`, `decoder::deblock` |
+| Interpolated luma and colour differences | `Planes` | `reconstruct::interpolate` |
+| Linear camera RGB | `Rgb`, `RgbPlanes` | `reconstruct::convert`, `reconstruct_rgb`, `convert_planar` |
+| White-balanced camera RGB | `Rgb` | `Pipeline::white_balance` |
+| CIE XYZ or output gamut | `Rgb` | `Pipeline::to_xyz`, `Pipeline::to_gamut` |
+| Soft-clipped gamut | `Rgb` | `Pipeline::soft_clip` |
+| Encoded output | `Image` | `Pipeline::encode`, `Pipeline::apply` |
+
+The reconstruction and colour stages have `_into` forms
+(`interpolate_into`, `convert_into`, `reconstruct_into`,
+`convert_planar_into`, `Pipeline::apply_into`, `white_balance_into` and
+so on) that write into caller buffers, so one set of buffers serves a
+whole clip. A buffer may be larger than needed; one that is too small is
+an `InvalidArgument` error. `Frame::plane_sizes`, `Planes::size_for`,
+`Rgb::len_for` and `Image::len_for` give the sizes before the first
+decode. To read frames on several threads, take the sample locations
+from the `Clip` and give each thread its own `File` (`Clip::path`) to
+read them with `container::read_sample`.
 
 Frames can also be decoded at a reduced size straight from the
 coefficients, without decoding the full picture first:
@@ -47,9 +73,12 @@ with the image between steps, run the stages one at a time; each returns
 a full image:
 
 ```rust
-let pipeline = braw_rs::color::Pipeline::for_camera(
-    camera, 5, kelvin, tint, iso, 0.0, Gamut::Rec709, Transfer::Bt1886,
-).unwrap();
+let settings = braw_rs::PipelineSettings {
+    gamut: Gamut::Rec709,
+    transfer: Transfer::Bt1886,
+    ..braw_rs::PipelineSettings::from_frame_metadata(&frame_meta)   // white balance, ISO
+};
+let pipeline = camera.pipeline(mode, &settings).unwrap();     // soft clip per camera
 let wb = pipeline.white_balance(&rgb);          // white-balanced camera RGB
 let xyz = pipeline.to_xyz(&wb);                 // CIE XYZ, D65 white
 let gamut = pipeline.to_gamut(&wb);             // linear Rec.709
@@ -67,9 +96,10 @@ rounding of the intermediate images.
 
 `examples/decode.rs` turns a frame into a 16-bit PPM in Blackmagic Film,
 scene-linear or Rec.709, or, with `--stage camera|wb|xyz|gamut|clipped`,
-writes that stage of the colour pipeline scene-linear. `--scale` picks a
-reduced decode size; anamorphic clips are desqueezed unless
-`--no-desqueeze` is given.
+writes that stage of the colour pipeline scene-linear; `--stage planes`
+writes the interpolated luma instead. `--scale` picks a reduced decode
+size, `--no-deblock` skips the deblocking filter, and anamorphic clips
+are desqueezed unless `--no-desqueeze` is given.
 
 ## What is decoded
 
@@ -118,15 +148,12 @@ cameras decode to coded planes; reconstruction needs a
   reconstructs in 85 ms and colour-processes in 35 ms; a 6K frame takes
   about 130, 180 and 125 ms. A 12K frame (12288x8040) reconstructs in
   about 760 ms.
-- Anamorphic clips are returned at the coded aspect; no desqueeze is
-  applied.
-- Reconstruction at reduced scales is approximate. Banded, four-colour
-  and large-block frames go through the full-scale interpolation at the
-  smaller size. The result is close to the expected reduced-scale RGB
-  but not equal to it. The mean error is around 1e-3 of the linear
-  output, with larger local errors. Classic-layout frames keep full-size chroma at
-  reduced scales and are not reconstructed. `reconstruct_rgb` returns an
-  error for them.
+- Only the 2x anamorphic squeeze is desqueezed, and only for the
+  colour-ratio cameras: `reconstruct_desqueezed` returns an error for the
+  luma-guided and four-colour methods, and other squeeze factors keep the
+  coded aspect. The desqueeze filters the interpolated planes before the
+  conversion to RGB, so it is part of `reconstruct_desqueezed` and there
+  is no desqueeze of an existing `Rgb`.
 - Highlight recovery, the generation-4 colour science, the parametric
   tone curve, the "Video"/"Extended Video" transfer functions and
   third-party log curves are not implemented.
