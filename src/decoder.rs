@@ -115,11 +115,12 @@ impl Frame {
 /// Options of a decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodeOptions {
-    /// Apply the in-loop deblocking filter to the luma plane (default
-    /// `true`). With `false` the frame holds the luma as it leaves the
-    /// inverse transform, with [`Frame::deblocked`] unset; [`deblock()`]
-    /// applies the filter later, with the same result as a decode with
-    /// `true`.
+    /// Finish the in-loop deblocking filter of the luma plane (default
+    /// `true`). The edges inside each tile are filtered as the tile is
+    /// decoded, whatever this says; with `false` the edges on the tile
+    /// boundaries are left unfiltered, with [`Frame::deblocked`] unset,
+    /// and [`deblock()`] filters them later, with the same result as a
+    /// decode with `true`.
     pub deblock: bool,
 }
 
@@ -448,12 +449,14 @@ fn has_deblocking(h: &FrameHeader, scale: Scale) -> bool {
     scale == Scale::Full || (h.mode == header::Mode::Large && scale == Scale::Half)
 }
 
-/// Apply the in-loop deblocking filter to a frame decoded with
+/// Filter the tile-boundary edges of a frame decoded with
 /// [`DecodeOptions::deblock`] off, leaving it as a default decode would
 /// have returned it, and set [`Frame::deblocked`]. Does nothing to a frame
 /// that is already deblocked or decoded at a scale without deblocking.
+/// (The edges inside the tiles are filtered while the tiles are decoded.)
 ///
-/// This lets a consumer look at the luma before and after the filter:
+/// This lets a consumer look at the luma before and after the
+/// tile-boundary filter:
 ///
 /// ```no_run
 /// # let sample: Vec<u8> = Vec::new();
