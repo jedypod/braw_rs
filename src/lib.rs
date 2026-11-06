@@ -35,6 +35,7 @@ pub mod container;
 pub mod deblock;
 pub mod decoder;
 pub mod error;
+pub mod fixtures;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod header;

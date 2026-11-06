@@ -9,32 +9,6 @@ use braw_rs::reconstruct::{CameraParams, Rect, convert, interpolate};
 use braw_rs::{Camera, Frame, FrameMetadata, PipelineSettings, Rgb, RgbPlanes, Scale};
 use std::path::PathBuf;
 
-/// Fixture frames and the cameras that recorded them.
-const FRAMES: &[(&str, &str)] = &[
-    ("ump46k", "Blackmagic URSA Mini Pro 4.6K"),
-    ("wedding", "Blackmagic URSA Mini Pro 4.6K"),
-    ("pocket4k", "Blackmagic Pocket Cinema Camera 4K"),
-    ("pocket6k", "Blackmagic Pocket Cinema Camera 4K"),
-    ("hadefilms", "Blackmagic Pocket Cinema Camera 4K"),
-    ("eva1_3to1", "EVA1"),
-    ("eva1_12to1", "EVA1"),
-    ("pyxis6k", "Blackmagic PYXIS 6K"),
-    ("pyxis6k_f1234", "Blackmagic PYXIS 6K"),
-    ("cc6k_c116", "Blackmagic Cinema Camera 6K"),
-    ("cc6k_c013", "Blackmagic Cinema Camera 6K"),
-    ("cc6k_c019", "Blackmagic Cinema Camera 6K"),
-    ("pyxis12k", "Blackmagic PYXIS 12K"),
-    ("ump_a001", "Blackmagic URSA Mini Pro 12K"),
-    ("ump12k_headlight", "Blackmagic URSA Mini Pro 12K"),
-    ("ump12k_lenkrad", "Blackmagic URSA Mini Pro 12K"),
-    ("ump12k_beach", "Blackmagic URSA Mini Pro 12K"),
-    ("ursacine12k_c031", "Blackmagic URSA Cine 12K LF"),
-    ("ursacine12k_c032", "Blackmagic URSA Cine 12K LF"),
-    ("ursacine12k_c066", "Blackmagic URSA Cine 12K LF"),
-    ("ursacine17k_c077", "Blackmagic URSA Cine 17K 65"),
-    ("ursacine17k_c078", "Blackmagic URSA Cine 17K 65"),
-];
-
 /// The largest difference the encoded stage may show, for every transfer
 /// function but the linear one (which must be exact). The device's `pow`
 /// and `log` are not correctly rounded; on the test frames the largest
@@ -72,12 +46,12 @@ struct Fixture {
 }
 
 fn load(dir: &std::path::Path) -> Vec<Fixture> {
-    FRAMES
+    braw_rs::fixtures::FIXTURES
         .iter()
-        .map(|&(name, camera)| Fixture {
-            name,
-            sample: std::fs::read(dir.join(format!("{name}.frame"))).unwrap(),
-            camera: Camera::new(camera),
+        .map(|f| Fixture {
+            name: f.name,
+            sample: f.read(dir).unwrap(),
+            camera: f.camera(),
         })
         .collect()
 }

@@ -256,8 +256,12 @@ machine has no GPU adapter. The
 bit-exactness and reconstruction tests read fixtures (frame samples with
 their expected decoded planes and processed output) from the directory named by
 `BRAW_FIXTURES`; they are made by tooling outside the repository and the
-tests are skipped without them. `BRAW_SAMPLE` points the container test
-at a real clip.
+tests are skipped without them. A sample carries no clip metadata, so
+`braw_rs::fixtures::FIXTURES` lists, for every fixture frame, what its
+source clip recorded (camera type, crop, colour generation, anamorphic
+squeeze, frame rate); applications that wrap the frames in a container of
+their own for tests read the same list. `BRAW_SAMPLE` points the container
+test at a real clip.
 
 ## License
 

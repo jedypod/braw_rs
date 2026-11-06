@@ -5,18 +5,19 @@
 use braw_rs::color::{Gamut, Pipeline, Transfer};
 use std::path::PathBuf;
 
-/// Fixture, camera, calibration variant, whether the soft clip applies.
-const CLIPS: &[(&str, &str, u8, bool)] = &[
-    ("ump46k", "Blackmagic URSA Mini Pro 4.6K", 1, true),
-    ("pocket4k", "Blackmagic Pocket Cinema Camera 4K", 1, true),
-    ("pocket6k", "Blackmagic Pocket Cinema Camera 4K", 1, true),
-    ("eva1_3to1", "EVA1", 1, true),
-    ("pyxis6k", "Blackmagic PYXIS 6K", 1, true),
-    ("cc6k_c116", "Blackmagic Cinema Camera 6K", 1, true),
-    ("pyxis12k", "Blackmagic PYXIS 12K", 2, false),
-    ("ump12k_headlight", "Blackmagic URSA Mini Pro 12K", 1, true),
-    ("ursacine12k_c032", "Blackmagic URSA Cine 12K LF", 1, true),
-    ("ursacine17k_c077", "Blackmagic URSA Cine 17K 65", 1, false),
+/// Fixture (its camera from [`braw_rs::fixtures`]), calibration variant,
+/// whether the soft clip applies.
+const CLIPS: &[(&str, u8, bool)] = &[
+    ("ump46k", 1, true),
+    ("pocket4k", 1, true),
+    ("pocket6k", 1, true),
+    ("eva1_3to1", 1, true),
+    ("pyxis6k", 1, true),
+    ("cc6k_c116", 1, true),
+    ("pyxis12k", 2, false),
+    ("ump12k_headlight", 1, true),
+    ("ursacine12k_c032", 1, true),
+    ("ursacine17k_c077", 1, false),
 ];
 
 fn f(p: &[u8], o: usize) -> f32 {
@@ -30,7 +31,8 @@ fn pipeline_matches_expected_parameters() {
         return;
     };
     let mut failures = Vec::new();
-    for &(name, camera, variant, clip_on) in CLIPS {
+    for &(name, variant, clip_on) in CLIPS {
+        let camera = braw_rs::fixtures::find(name).unwrap().camera_type;
         let p = std::fs::read(dir.join(format!("process/{name}.P.bin"))).unwrap();
         let sample = std::fs::read(dir.join(format!("{name}.frame"))).unwrap();
         let fm = braw_rs::FrameMetadata::parse(&sample)

@@ -16,6 +16,40 @@ fn names(dir: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
+/// Every frame in the directory is in the manifest, and each manifest
+/// crop fits inside its frame's coded picture.
+#[test]
+fn manifest_covers_the_fixture_directory() {
+    let Some(dir) = fixtures() else {
+        eprintln!("BRAW_FIXTURES not set; skipping");
+        return;
+    };
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "frame") {
+            let name = path.file_stem().unwrap().to_string_lossy();
+            assert!(
+                braw_rs::fixtures::find(&name).is_some(),
+                "{name} is not in the manifest"
+            );
+        }
+    }
+    for f in &braw_rs::fixtures::FIXTURES {
+        let sample = f.read(&dir).unwrap();
+        let picture = braw_rs::header::split_sample(&sample).unwrap().picture;
+        let header = braw_rs::header::parse_header(picture).unwrap();
+        let [x, y] = f.crop_origin;
+        let [w, h] = f.crop_size;
+        assert!(
+            x + w <= header.coded_width as f32 && y + h <= header.coded_height as f32,
+            "{}: crop {w}x{h}+{x}+{y} outside {}x{}",
+            f.name,
+            header.coded_width,
+            header.coded_height
+        );
+    }
+}
+
 #[test]
 fn decodes_match_expected() {
     let Some(dir) = fixtures() else {
