@@ -1148,6 +1148,7 @@ mod tests {
     }
 
     fn check_clip(file: Vec<u8>, samples: &[Vec<u8>]) {
+        let file_copy = file.clone();
         let mut clip = Clip::from_reader(Cursor::new(file)).unwrap();
         assert_eq!(clip.frame_count(), 2);
         assert_eq!(&clip.fourcc(), b"brxq");
@@ -1174,6 +1175,26 @@ mod tests {
         assert_eq!(m.f32("analog_gain"), Some(1.25));
         assert_eq!(m.u32("braw_codec_bitrate"), Some(123_456));
         assert_eq!(m.crop_origin(), None);
+        // no origin: the crop starts at zero; sizes follow the scale
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width: 6048,
+            height: 4032,
+        };
+        assert_eq!(m.crop_rect(Mode::Banded, Scale::Full), Some(full));
+        assert_eq!(
+            m.crop_rect(Mode::Large, Scale::Half),
+            Some(Rect {
+                width: 4032,
+                height: 2688,
+                ..full
+            })
+        );
+        assert_eq!(
+            ClipMetadata::default().crop_rect(Mode::Banded, Scale::Full),
+            None
+        );
         assert_eq!(m.manufacturer(), None);
         assert_eq!(m.str("viewing_bmdgen"), None);
         assert_eq!(
@@ -1198,6 +1219,14 @@ mod tests {
         let f1 = clip.read_frame(1).unwrap();
         assert_eq!(f1, samples[1]);
         assert!(clip.read_frame(2).is_err());
+        // positional reads through a second reader equal read_frame
+        let mut second = Cursor::new(file_copy);
+        for (i, sample) in samples.iter().enumerate() {
+            let location = clip.sample_location(i).unwrap();
+            assert_eq!(&read_sample(&mut second, location).unwrap(), sample);
+        }
+        assert!(read_sample(&mut second, (16, usize::MAX >> 8)).is_err());
+        assert_eq!(clip.path(), None);
 
         let fm = clip.frame_metadata(0).unwrap().unwrap();
         assert_eq!(fm, FrameMetadata::parse(&f0).unwrap().unwrap());
