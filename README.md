@@ -156,13 +156,13 @@ Parity with the host, checked on every fixture frame by `tests/gpu.rs`:
 The shaders repeat the host's arithmetic operation for operation:
 every product rounded on its own (an XOR with a zero read from a
 storage buffer keeps the compiler from fusing or simplifying across
-operations), divisions corrected to the correctly rounded quotient,
-the host's clamp semantics, and the lattice interpolation, which the
-host runs in double precision, in an exact integer emulation of IEEE
-f64. The transfer functions use the GPU's `pow` and `log`, which are
-not correctly rounded; that is the only stage with a tolerance. The
-per-pixel colour work is single precision on the host too, which makes
-the staged and one-pass colour results equal.
+operations), divisions corrected to the correctly rounded quotient and
+the host's clamp semantics. The transfer functions use the GPU's `pow`
+and `log`, which are not correctly rounded; that is the only stage with
+a tolerance. Every per-pixel pass is single precision on the host too,
+the lattice interpolation included, with the weights and matrices
+derived in double precision; that is what makes the staged and one-pass
+colour results equal.
 
 Not on the GPU: entropy decoding, the transforms of the reduced scales
 (their frames are uploaded instead), and the anamorphic desqueeze.
@@ -176,7 +176,7 @@ reads the planes the GPU decode left on the device.
 | --- | --- | --- | --- | --- | --- | --- |
 | 4.6K classic | 29 | 24 + 12 | 36 + 20 + 32 | 10 | 15 | 91 |
 | 6K banded | 83 | 41 + 25 | 91 + 34 + 74 | 21 | 32 | 177 |
-| 12K four-colour | 225 | 137 + 47 | 625 + 90 + 207 | 90 | 131 | 372 |
+| 12K four-colour | 129 | 50 + 28 | 114 + 39 + 59 | 20 | 35 | 221 |
 | 12K large | 698 | 277 + 140 | 835 + 203 + 535 | 114 | 230 | 1026 |
 | 17K large | 554 | 194 + 119 | 575 + 216 + 337 | 140 | 274 | 1059 |
 
