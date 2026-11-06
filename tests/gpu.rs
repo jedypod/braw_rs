@@ -303,3 +303,378 @@ fn crops_and_bands_match_the_host() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+/// The GPU transform and deblocking of every fixture frame's coefficients
+/// equal the host decode, with and without deblocking, and a frame
+/// developed straight from the GPU planes equals one developed from the
+/// host planes.
+#[test]
+fn transform_matches_the_host_on_every_fixture() {
+    use braw_rs::decoder::{DecodeOptions, decode_coefficients, transform_with};
+    use braw_rs::gpu::GpuDecoder;
+    let Some(dir) = fixtures() else {
+        eprintln!("BRAW_FIXTURES not set; skipping");
+        return;
+    };
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut decoder = GpuDecoder::new(&device);
+    let mut dev = GpuDeveloper::with_pipelines(decoder.pipelines().clone());
+    let only = std::env::var("BRAW_ONLY").ok();
+    let mut failures = Vec::new();
+    for f in load(&dir) {
+        if only.as_deref().is_some_and(|o| !f.name.contains(o)) {
+            continue;
+        }
+        let c = decode_coefficients(&f.sample).unwrap();
+        for deblock in [true, false] {
+            let options = DecodeOptions { deblock };
+            let host = transform_with(&c, &options);
+            let frame = decoder
+                .decode_coefficients_with(&device, &queue, &c, &options)
+                .unwrap();
+            let gpu = frame.download(&device, &queue).unwrap();
+            let luma = gpu
+                .luma
+                .iter()
+                .zip(&host.luma)
+                .filter(|(a, b)| a != b)
+                .count();
+            let chroma: usize = (0..2)
+                .map(|p| {
+                    gpu.chroma[p]
+                        .iter()
+                        .zip(&host.chroma[p])
+                        .filter(|(a, b)| a != b)
+                        .count()
+                })
+                .sum();
+            eprintln!(
+                "{} deblock {deblock}: luma diff {luma} chroma diff {chroma}",
+                f.name
+            );
+            for (i, (a, b)) in gpu
+                .luma
+                .iter()
+                .zip(&host.luma)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .take(8)
+            {
+                eprintln!(
+                    "  luma ({}, {}): gpu {a} host {b}",
+                    i % host.luma_width,
+                    i / host.luma_width
+                );
+            }
+            for p in 0..2 {
+                for (i, (a, b)) in gpu.chroma[p]
+                    .iter()
+                    .zip(&host.chroma[p])
+                    .enumerate()
+                    .filter(|(_, (a, b))| a != b)
+                    .take(4)
+                {
+                    eprintln!(
+                        "  chroma{p} ({}, {}): gpu {a} host {b}",
+                        i % host.chroma_width,
+                        i / host.chroma_width
+                    );
+                }
+            }
+            if luma + chroma != 0 || gpu.deblocked != host.deblocked {
+                failures.push(format!(
+                    "{} deblock {deblock}: luma {luma} chroma {chroma}",
+                    f.name
+                ));
+            }
+            if deblock && f.name == "pyxis12k" {
+                let params = f.params(&host);
+                let pipeline = f.pipeline(&host);
+                let crop = host.rect();
+                let a = dev
+                    .develop(
+                        &device,
+                        &queue,
+                        &frame,
+                        &params,
+                        crop,
+                        Some(&pipeline),
+                        Stage::SoftClipped,
+                    )
+                    .unwrap()
+                    .download(&device, &queue)
+                    .unwrap();
+                let b = dev
+                    .develop_frame(
+                        &device,
+                        &queue,
+                        &host,
+                        &params,
+                        crop,
+                        Some(&pipeline),
+                        Stage::SoftClipped,
+                    )
+                    .unwrap()
+                    .download(&device, &queue)
+                    .unwrap();
+                assert!(a == b, "developing the GPU planes differs");
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Copy a whole buffer to the host.
+fn read_back(device: &wgpu::Device, queue: &wgpu::Queue, src: &wgpu::Buffer) -> Vec<u8> {
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: src.size(),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_buffer_to_buffer(src, 0, &staging, 0, src.size());
+    queue.submit([encoder.finish()]);
+    staging
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    staging.slice(..).get_mapped_range().to_vec()
+}
+
+/// A decode and a develop recorded into one encoder, every storage
+/// request a region of one shared buffer as an arena would hand them out,
+/// equal the host; bindings off the alignment, too small or without the
+/// usage a request needs are refused, and a frame too large for the
+/// device's limits is an error rather than a failed allocation.
+#[test]
+fn record_into_regions_of_one_buffer() {
+    use braw_rs::decoder::{DecodeOptions, decode_coefficients, transform};
+    use braw_rs::gpu::{
+        DecodeBuffers, DevelopBuffers, FrameShape, GpuError, GpuPipelines, decode_footprint,
+        develop_footprint,
+    };
+    let Some(dir) = fixtures() else {
+        eprintln!("BRAW_FIXTURES not set; skipping");
+        return;
+    };
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let fixtures = load(&dir);
+    let f = fixtures.iter().find(|f| f.name == "pocket6k").unwrap();
+    let c = decode_coefficients(&f.sample).unwrap();
+    let frame = transform(&c);
+    let params = f.params(&frame);
+    let pipeline = f.pipeline(&frame);
+    let crop = Rect {
+        x: 16,
+        y: 8,
+        width: 512,
+        height: 256,
+    };
+    let host =
+        pipeline.soft_clip(&pipeline.to_gamut(&pipeline.white_balance(
+            &convert(&interpolate(&frame, &params).unwrap(), &params, crop).unwrap(),
+        )));
+    let pipelines = GpuPipelines::new(&device);
+    let limits = device.limits();
+    let align = u64::from(limits.min_storage_buffer_offset_alignment);
+    let shape = FrameShape::new(&c.header, Scale::Full);
+    let dfp = decode_footprint(&c.header, &limits);
+    let vfp = develop_footprint(&shape, &params, crop, 64, &limits);
+    let mut end = 0u64;
+    let mut place = |bytes: u64| {
+        let at = end.next_multiple_of(align);
+        end = at + bytes;
+        (at, bytes)
+    };
+    let d: Vec<_> = dfp.requests()[1..].iter().map(|r| place(r.bytes)).collect();
+    let v: Vec<_> = vfp.requests()[1..].iter().map(|r| place(r.bytes)).collect();
+    let arena = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("arena"),
+        size: end.next_multiple_of(4),
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let uniform = |r: braw_rs::gpu::BufferRequest| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(r.label),
+            size: r.bytes,
+            usage: r.usage,
+            mapped_at_creation: false,
+        })
+    };
+    let (dparams, vparams) = (uniform(dfp.params), uniform(vfp.params));
+    let region = |(at, bytes): (u64, u64)| wgpu::BufferBinding {
+        buffer: &arena,
+        offset: at,
+        size: wgpu::BufferSize::new(bytes),
+    };
+    let decode_buffers = DecodeBuffers {
+        params: dparams.as_entire_buffer_binding(),
+        coefs: region(d[0]),
+        decoded: region(d[1]),
+        side: region(d[2]),
+        luma: region(d[3]),
+        chroma0: region(d[4]),
+        chroma1: region(d[5]),
+    };
+    let develop_buffers = DevelopBuffers {
+        params: vparams.as_entire_buffer_binding(),
+        tables: region(v[0]),
+        luma: region(d[3]),
+        chroma0: region(d[4]),
+        chroma1: region(d[5]),
+        ys: region(v[1]),
+        red: region(v[2]),
+        green: region(v[3]),
+        blue: region(v[4]),
+    };
+    let options = DecodeOptions::default();
+    let mut encoder = device.create_command_encoder(&Default::default());
+    pipelines
+        .record_decode(&device, &mut encoder, &c, &options, &decode_buffers)
+        .unwrap();
+    let stage = Stage::SoftClipped;
+    pipelines
+        .record_develop(
+            &device,
+            &mut encoder,
+            &shape,
+            &params,
+            crop,
+            Some(&pipeline),
+            stage,
+            64,
+            &develop_buffers,
+        )
+        .unwrap();
+    queue.submit([encoder.finish()]);
+    let all = read_back(&device, &queue, &arena);
+    for (k, &(at, bytes)) in v[2..].iter().enumerate() {
+        let plane: Vec<u32> = all[at as usize..(at + bytes) as usize]
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        let want: Vec<u32> = host
+            .data
+            .iter()
+            .skip(k)
+            .step_by(3)
+            .map(|v| v.to_bits())
+            .collect();
+        assert!(plane == want, "channel {k} differs from the host");
+    }
+
+    let try_develop = |buffers: &DevelopBuffers<'_>| {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        pipelines.record_develop(
+            &device,
+            &mut encoder,
+            &shape,
+            &params,
+            crop,
+            Some(&pipeline),
+            stage,
+            64,
+            buffers,
+        )
+    };
+    let misaligned = DevelopBuffers {
+        ys: wgpu::BufferBinding {
+            offset: v[1].0 + 4,
+            ..region(v[1])
+        },
+        ..develop_buffers.clone()
+    };
+    assert!(matches!(
+        try_develop(&misaligned),
+        Err(GpuError::Misaligned { .. })
+    ));
+    let small = DevelopBuffers {
+        red: region((v[2].0, v[2].1 - 4)),
+        ..develop_buffers.clone()
+    };
+    assert!(matches!(
+        try_develop(&small),
+        Err(GpuError::BufferTooSmall { .. })
+    ));
+    let copy_only = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: v[3].1,
+        usage: wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let no_storage = DevelopBuffers {
+        green: copy_only.as_entire_buffer_binding(),
+        ..develop_buffers.clone()
+    };
+    assert!(matches!(
+        try_develop(&no_storage),
+        Err(GpuError::MissingUsage { .. })
+    ));
+    let outside = Rect {
+        x: frame.width() - 8,
+        ..crop
+    };
+    let mut encoder = device.create_command_encoder(&Default::default());
+    assert!(matches!(
+        pipelines.record_develop(
+            &device,
+            &mut encoder,
+            &shape,
+            &params,
+            outside,
+            None,
+            Stage::Camera,
+            64,
+            &develop_buffers
+        ),
+        Err(GpuError::Host(_))
+    ));
+    let mut encoder = device.create_command_encoder(&Default::default());
+    assert!(matches!(
+        pipelines.record_develop(
+            &device,
+            &mut encoder,
+            &shape,
+            &params,
+            crop,
+            None,
+            Stage::Gamut,
+            64,
+            &develop_buffers
+        ),
+        Err(GpuError::Host(_))
+    ));
+
+    // A device with wgpu's default limits cannot hold a 12K frame's planes.
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let (small_device, small_queue) =
+        pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let big = fixtures
+        .iter()
+        .find(|f| f.name == "ursacine12k_c032")
+        .unwrap();
+    let big_frame = braw_rs::decode_frame(&big.sample).unwrap();
+    let mut dev = GpuDeveloper::new(&small_device);
+    let result = dev.develop_frame(
+        &small_device,
+        &small_queue,
+        &big_frame,
+        &big.params(&big_frame),
+        big_frame.rect(),
+        None,
+        Stage::Camera,
+    );
+    assert!(
+        matches!(result, Err(GpuError::TooLarge { .. })),
+        "{result:?}"
+    );
+}
