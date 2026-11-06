@@ -66,7 +66,7 @@ fn pipeline_matches_expected_parameters() {
             "ursacine12k_c032" => braw_rs::Mode::Large,
             _ => braw_rs::Mode::Classic,
         };
-        let method = braw_rs::camera::params(camera, mode).unwrap().method;
+        let method = braw_rs::camera::sensor(camera).unwrap().method(mode);
         assert_eq!(
             braw_rs::color::soft_clip_enabled(camera, method),
             clip_on,

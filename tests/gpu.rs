@@ -58,7 +58,9 @@ fn load(dir: &std::path::Path) -> Vec<Fixture> {
 
 impl Fixture {
     fn params(&self, frame: &Frame) -> CameraParams {
-        self.camera.params(frame.header.mode).expect("sensor")
+        self.camera
+            .params(frame.header.mode, self.pipeline(frame).gains)
+            .expect("sensor")
     }
 
     fn pipeline(&self, frame: &Frame) -> Pipeline {

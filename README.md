@@ -14,7 +14,11 @@ let camera = braw_rs::Camera::from_metadata(clip.metadata());   // looked up onc
 let sample = clip.read_frame(0)?;
 let frame = braw_rs::decode_frame(&sample)?;      // 12-bit luma + two chroma planes
 let mode = frame.header.mode;
-let params = camera.params(mode).unwrap();
+let settings = braw_rs::FrameMetadata::parse(&sample)?
+    .map(|m| braw_rs::PipelineSettings::from_frame_metadata(&m))
+    .unwrap_or_default();
+let pipeline = camera.pipeline(mode, &settings).unwrap(); // as-shot colour
+let params = camera.params(mode, pipeline.gains).unwrap();
 let crop = clip.metadata().crop_rect(mode, frame.scale).unwrap_or(frame.rect());
 let rgb = braw_rs::reconstruct_rgb(&frame, &params, crop)?;   // linear camera RGB, f32
 ```

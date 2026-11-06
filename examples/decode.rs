@@ -119,7 +119,23 @@ fn main() {
     }
     let camera = braw_rs::Camera::from_metadata(&meta);
     let mode = frame.header.mode;
-    let params = camera.params(mode).unwrap_or_else(|| {
+    let settings = braw_rs::PipelineSettings {
+        generation: meta.viewing_bmdgen().unwrap_or(5) as u8,
+        gamut,
+        transfer,
+        ..frame_meta
+            .as_ref()
+            .map(braw_rs::PipelineSettings::from_frame_metadata)
+            .unwrap_or_default()
+    };
+    let mut pipeline = camera.pipeline(mode, &settings).unwrap_or_else(|| {
+        panic!(
+            "no colour calibration known for camera {:?}",
+            camera.camera_type()
+        )
+    });
+    // the shadow stage of four-colour sensors follows the white balance
+    let params = camera.params(mode, pipeline.gains).unwrap_or_else(|| {
         panic!(
             "no reconstruction parameters known for camera {:?}",
             camera.camera_type()
@@ -165,21 +181,6 @@ fn main() {
             eprintln!("the GPU path does not desqueeze; add --no-desqueeze");
             std::process::exit(2);
         }
-        let settings = braw_rs::PipelineSettings {
-            generation: meta.viewing_bmdgen().unwrap_or(5) as u8,
-            gamut,
-            transfer,
-            ..frame_meta
-                .as_ref()
-                .map(braw_rs::PipelineSettings::from_frame_metadata)
-                .unwrap_or_default()
-        };
-        let pipeline = camera.pipeline(mode, &settings).unwrap_or_else(|| {
-            panic!(
-                "no colour calibration known for camera {:?}",
-                camera.camera_type()
-            )
-        });
         let image = gpu_path::develop(
             &sample,
             &frame,
@@ -213,21 +214,6 @@ fn main() {
         rgb.height,
         t.elapsed()
     );
-    let settings = braw_rs::PipelineSettings {
-        generation: meta.viewing_bmdgen().unwrap_or(5) as u8,
-        gamut,
-        transfer,
-        ..frame_meta
-            .as_ref()
-            .map(braw_rs::PipelineSettings::from_frame_metadata)
-            .unwrap_or_default()
-    };
-    let mut pipeline = camera.pipeline(mode, &settings).unwrap_or_else(|| {
-        panic!(
-            "no colour calibration known for camera {:?}",
-            camera.camera_type()
-        )
-    });
     let t = std::time::Instant::now();
     let image = match stage.as_deref() {
         None => pipeline.apply(&rgb),

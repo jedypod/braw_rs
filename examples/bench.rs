@@ -162,10 +162,10 @@ fn bench_develop(
     runs: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mode = frame.header.mode;
-    let params = camera
-        .params(mode)
-        .ok_or("camera without sensor parameters")?;
     let pipeline = pipeline_for(sample, frame, camera)?;
+    let params = camera
+        .params(mode, pipeline.gains)
+        .ok_or("camera without sensor parameters")?;
     let crop = frame.rect();
     let mut planes = Planes::default();
     report(
@@ -263,10 +263,10 @@ mod gpu {
         camera: &Camera,
         runs: usize,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let params = camera
-            .params(frame.header.mode)
-            .ok_or("camera without sensor parameters")?;
         let pipeline = pipeline_for(sample, frame, camera)?;
+        let params = camera
+            .params(frame.header.mode, pipeline.gains)
+            .ok_or("camera without sensor parameters")?;
         let crop = frame.rect();
         let mut decoder = GpuDecoder::new(device);
         let mut developer = GpuDeveloper::with_pipelines(decoder.pipelines().clone());

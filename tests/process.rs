@@ -61,8 +61,9 @@ fn reconstruction_matches_expected() {
     assert!(failures.is_empty(), "{failures:?}");
 }
 
-/// The known-camera table gives, for each fixture's camera and codec mode,
-/// exactly the reconstruction parameters of its parameter block.
+/// The known-camera table gives, for each fixture's camera and codec mode
+/// developed with the white balance of its parameter block, exactly the
+/// reconstruction parameters of that block, shadow targets included.
 #[test]
 fn camera_table_matches_parameter_blocks() {
     let Some(dir) = std::env::var_os("BRAW_FIXTURES").map(PathBuf::from) else {
@@ -78,7 +79,8 @@ fn camera_table_matches_parameter_blocks() {
         let sample = fixture.read(&dir).unwrap();
         let picture = braw_rs::header::split_sample(&sample).unwrap().picture;
         let mode = braw_rs::header::parse_header(picture).unwrap().mode;
-        let table = fixture.camera().params(mode);
+        let gains = [0x1c0, 0x1c4, 0x1c8].map(|o| f64::from(p.f(o)));
+        let table = fixture.camera().params(mode, gains);
         if table.as_ref() != Some(&params(&p)) {
             eprintln!("{name} ({}, {mode:?}): {table:?}", fixture.camera_type);
             failures.push(name.to_string());

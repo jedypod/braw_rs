@@ -613,9 +613,17 @@ R = Y + b C0 + a C1     G = Y + b C0 + b C1     B = Y + a C0 + b C1
 
 clamped to `[0, 4095]` (codes) or `[0, 65535]` (linear). In the code
 domain each channel is then passed through the companding curve and
-clamped to `[0, clamp]`. Four-colour sensors first apply a shadow stage to
-the differences: `d = Y - black`, `t = clamp((d - start)*slope, 0, 1)`,
-`t = clamp(offset + t*gain, 0, 1)`, `C = C + t*(target*d - C)`.
+clamped to `[0, clamp]`. Four-colour sensors, in the large and the
+four-colour layouts alike, first apply a shadow stage to the linearised
+differences: `d = Y - black`, `t = clamp(d*0.02, 0, 1)`,
+`t = clamp(0.5 - 0.5*t, 0, 1)`, `C = C + t*(target*d - C)`, which fades
+the colour of the darkest values towards the white the frame is developed
+with. The targets are the colour differences per unit luma of the camera
+RGB that the white-balance gains `(gR, gG, gB)` map to neutral, in single
+precision: with `r = 1/gR`, `g = 1/gG`, `b = 1/gB` and
+`s = (r + g) + b`, `target0 = 1.5*(b - g)/s` for `C0` and
+`target1 = 1.5*(r - g)/s` for `C1`. Developing a frame with another white
+balance therefore changes its reconstruction in the shadows.
 
 The result is linear camera RGB on a 16-bit scale with black at the
 sensor's black level; the picture is the `crop_size` rectangle at

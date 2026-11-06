@@ -1200,7 +1200,12 @@ mod tests {
     }
 
     fn lattice_params() -> CameraParams {
-        crate::camera::params("Blackmagic URSA Cine 12K LF", Mode::FourColor).unwrap()
+        crate::camera::params(
+            "Blackmagic URSA Cine 12K LF",
+            Mode::FourColor,
+            [2.4, 1.0, 1.1],
+        )
+        .unwrap()
     }
 
     #[test]
@@ -1224,7 +1229,9 @@ mod tests {
             );
         }
         // the methods without the lattice need no scratch
-        let guided = crate::camera::params("Blackmagic URSA Mini Pro 4.6K", Mode::Classic).unwrap();
+        let guided =
+            crate::camera::params("Blackmagic URSA Mini Pro 4.6K", Mode::Classic, [1.0; 3])
+                .unwrap();
         let f = develop_footprint(&shape(320, 96, Mode::Classic), &guided, crop, 16, &limits);
         assert_eq!((f.tables.bytes, f.ys.bytes), (4, 4));
     }

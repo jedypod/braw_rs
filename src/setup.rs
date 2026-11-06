@@ -8,11 +8,13 @@
 //! let camera = Camera::from_metadata(clip.metadata());
 //! let sample = clip.read_frame(0)?;
 //! let frame = braw_rs::decode_frame(&sample)?;
-//! let params = camera.params(frame.header.mode).expect("known sensor");
 //! let settings = FrameMetadata::parse(&sample)?
 //!     .map(|m| PipelineSettings::from_frame_metadata(&m))
 //!     .unwrap_or_default();
 //! let pipeline = camera.pipeline(frame.header.mode, &settings).expect("calibrated");
+//! let params = camera
+//!     .params(frame.header.mode, pipeline.gains)
+//!     .expect("known sensor");
 //! # let _ = (params, pipeline);
 //! # Ok(())
 //! # }
@@ -63,10 +65,11 @@ impl Camera {
         self.sensor
     }
 
-    /// Reconstruction parameters for frames of codec mode `mode`, if the
-    /// sensor is known.
-    pub fn params(&self, mode: Mode) -> Option<CameraParams> {
-        self.sensor.map(|s| s.params(mode))
+    /// Reconstruction parameters for frames of codec mode `mode` developed
+    /// with white-balance gains `white_balance` (the frame's
+    /// [`Pipeline`]'s `gains`), if the sensor is known.
+    pub fn params(&self, mode: Mode, white_balance: [f64; 3]) -> Option<CameraParams> {
+        self.sensor.map(|s| s.params(mode, white_balance))
     }
 
     /// The colour calibration for colour science generation `generation`.
@@ -78,8 +81,8 @@ impl Camera {
     /// `mode` ([`color::soft_clip_enabled`]; on for cameras without a
     /// sensor record).
     pub fn soft_clip_enabled(&self, mode: Mode) -> bool {
-        self.params(mode)
-            .is_none_or(|p| color::soft_clip_enabled(&self.camera_type, p.method))
+        self.sensor
+            .is_none_or(|s| color::soft_clip_enabled(&self.camera_type, s.method(mode)))
     }
 
     /// The colour pipeline for frames of codec mode `mode` with
@@ -106,13 +109,14 @@ mod tests {
         let cam = Camera::new(name);
         assert_eq!(cam.camera_type(), name);
         assert!(cam.sensor().is_some());
+        let wb = [2.0, 1.0, 1.5];
         assert_eq!(
-            cam.params(Mode::Classic),
-            camera::params(name, Mode::Classic)
+            cam.params(Mode::Classic, wb),
+            camera::params(name, Mode::Classic, wb)
         );
         assert!(cam.calibration(5).is_some());
         let unknown = Camera::new("no such camera");
-        assert!(unknown.sensor().is_none() && unknown.params(Mode::Banded).is_none());
+        assert!(unknown.sensor().is_none() && unknown.params(Mode::Banded, [1.0; 3]).is_none());
         assert!(unknown.soft_clip_enabled(Mode::Banded));
         assert!(
             unknown
@@ -129,7 +133,7 @@ mod tests {
     fn pipeline_applies_the_soft_clip_rule() {
         let name = "Blackmagic URSA Cine 12K LF";
         let cam = Camera::new(name);
-        let lattice = cam.params(Mode::FourColor).unwrap().method;
+        let lattice = cam.sensor().unwrap().method(Mode::FourColor);
         assert_eq!(lattice, ChromaMethod::Lattice);
         assert!(!cam.soft_clip_enabled(Mode::FourColor));
         assert!(cam.soft_clip_enabled(Mode::Large));

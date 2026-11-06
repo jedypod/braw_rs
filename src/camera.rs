@@ -26,11 +26,8 @@ pub struct SensorParams {
     pub chroma_floor: f32,
     /// Black level.
     pub black: f32,
-    /// Shadow chroma stage of four-colour sensors in the scaled (four-colour) codec mode: `(start, slope, offset, gain, target0, target1)`.
-    pub shadow_four_color: Option<[f32; 6]>,
-    /// Shadow chroma stage in the full-resolution (large-block) codec mode.
-    pub shadow_large: Option<[f32; 6]>,
-    /// Whether the sensor is a four-colour type whose planes are linearised before conversion.
+    /// Whether the sensor is a four-colour type whose planes are linearised
+    /// before conversion, with a shadow chroma stage ([`ShadowChroma::new`]).
     pub four_color: bool,
 }
 
@@ -51,8 +48,6 @@ pub const SENSORS: [SensorParams; 13] = [
         chroma_zero: 512.0,
         chroma_floor: 18.0,
         black: 512.0,
-        shadow_four_color: None,
-        shadow_large: None,
         four_color: false,
     },
     SensorParams {
@@ -70,8 +65,6 @@ pub const SENSORS: [SensorParams; 13] = [
         chroma_zero: 512.0,
         chroma_floor: 37.0,
         black: 512.0,
-        shadow_four_color: Some([0.0, 0.0199999996, 0.5, -0.5, -0.0133890649, -0.410531819]),
-        shadow_large: None,
         four_color: true,
     },
     SensorParams {
@@ -89,8 +82,6 @@ pub const SENSORS: [SensorParams; 13] = [
         chroma_zero: 512.0,
         chroma_floor: 18.0,
         black: 512.0,
-        shadow_four_color: None,
-        shadow_large: None,
         four_color: false,
     },
     SensorParams {
@@ -108,8 +99,6 @@ pub const SENSORS: [SensorParams; 13] = [
         chroma_zero: 512.0,
         chroma_floor: 22.0,
         black: 512.0,
-        shadow_four_color: None,
-        shadow_large: None,
         four_color: false,
     },
     SensorParams {
@@ -127,8 +116,6 @@ pub const SENSORS: [SensorParams; 13] = [
         chroma_zero: 512.0,
         chroma_floor: 25.0,
         black: 512.0,
-        shadow_four_color: None,
-        shadow_large: None,
         four_color: false,
     },
     SensorParams {
@@ -146,8 +133,6 @@ pub const SENSORS: [SensorParams; 13] = [
         chroma_zero: 512.0,
         chroma_floor: 25.0,
         black: 512.0,
-        shadow_four_color: None,
-        shadow_large: None,
         four_color: false,
     },
     SensorParams {
@@ -165,8 +150,6 @@ pub const SENSORS: [SensorParams; 13] = [
         chroma_zero: 511.999969,
         chroma_floor: 35.0,
         black: 512.0,
-        shadow_four_color: None,
-        shadow_large: Some([0.0, 0.0199999996, 0.5, -0.5, -0.0208837576, -0.425908476]),
         four_color: true,
     },
     SensorParams {
@@ -184,8 +167,6 @@ pub const SENSORS: [SensorParams; 13] = [
         chroma_zero: 512.0,
         chroma_floor: 37.0,
         black: 512.0,
-        shadow_four_color: Some([0.0, 0.0199999996, 0.5, -0.5, -0.0133890649, -0.410531819]),
-        shadow_large: None,
         four_color: true,
     },
     SensorParams {
@@ -203,8 +184,6 @@ pub const SENSORS: [SensorParams; 13] = [
         chroma_zero: 512.0,
         chroma_floor: 48.0,
         black: 512.0,
-        shadow_four_color: Some([0.0, 0.0199999996, 0.5, -0.5, -0.152441099, -0.38777113]),
-        shadow_large: Some([0.0, 0.0199999996, 0.5, -0.5, -0.0106596053, -0.367843419]),
         four_color: true,
     },
     SensorParams {
@@ -222,8 +201,6 @@ pub const SENSORS: [SensorParams; 13] = [
         chroma_zero: 512.0,
         chroma_floor: 48.0,
         black: 512.0,
-        shadow_four_color: Some([0.0, 0.0199999996, 0.5, -0.5, -0.0535874665, -0.382248133]),
-        shadow_large: None,
         four_color: true,
     },
     SensorParams {
@@ -241,8 +218,6 @@ pub const SENSORS: [SensorParams; 13] = [
         chroma_zero: 160.0,
         chroma_floor: 28.0,
         black: 160.0,
-        shadow_four_color: None,
-        shadow_large: None,
         four_color: false,
     },
     SensorParams {
@@ -260,8 +235,6 @@ pub const SENSORS: [SensorParams; 13] = [
         chroma_zero: 160.0,
         chroma_floor: 28.0,
         black: 160.0,
-        shadow_four_color: None,
-        shadow_large: None,
         four_color: false,
     },
     SensorParams {
@@ -279,8 +252,6 @@ pub const SENSORS: [SensorParams; 13] = [
         chroma_zero: 1023.99994,
         chroma_floor: 28.0,
         black: 1024.0,
-        shadow_four_color: None,
-        shadow_large: None,
         four_color: false,
     },
 ];
@@ -290,37 +261,30 @@ pub fn sensor(camera_type: &str) -> Option<&'static SensorParams> {
     SENSORS.iter().find(|s| s.camera_type == camera_type)
 }
 
-/// Reconstruction parameters for a known camera and the codec mode of a frame.
-pub fn params(camera_type: &str, mode: Mode) -> Option<CameraParams> {
-    sensor(camera_type).map(|s| s.params(mode))
+/// Reconstruction parameters for a known camera, the codec mode of a frame
+/// and the white-balance gains it is developed with ([`SensorParams::params`]).
+pub fn params(camera_type: &str, mode: Mode, white_balance: [f64; 3]) -> Option<CameraParams> {
+    sensor(camera_type).map(|s| s.params(mode, white_balance))
 }
 
 impl SensorParams {
-    /// Reconstruction parameters for frames of codec mode `mode`.
-    pub fn params(&self, mode: Mode) -> CameraParams {
+    /// The chroma reconstruction method of frames of codec mode `mode`.
+    pub fn method(&self, mode: Mode) -> ChromaMethod {
+        match (self.four_color, mode) {
+            (true, Mode::Large) => ChromaMethod::RatioLinear,
+            (true, _) => ChromaMethod::Lattice,
+            (false, Mode::Classic) => ChromaMethod::LumaGuided,
+            (false, _) => ChromaMethod::Ratio,
+        }
+    }
+
+    /// Reconstruction parameters for frames of codec mode `mode` developed
+    /// with white-balance gains `white_balance` (camera R, G, B multipliers,
+    /// such as [`crate::color::Pipeline`]'s `gains`). Only the shadow chroma
+    /// stage of four-colour sensors depends on the gains.
+    pub fn params(&self, mode: Mode, white_balance: [f64; 3]) -> CameraParams {
         let d = self.decompand;
-        let shadow = |p: Option<[f32; 6]>| {
-            p.map(|v| ShadowChroma {
-                black: self.black,
-                start: v[0],
-                slope: v[1],
-                offset: v[2],
-                gain: v[3],
-                target0: v[4],
-                target1: v[5],
-            })
-        };
-        let (method, shadow_chroma) = if self.four_color {
-            match mode {
-                Mode::Large => (ChromaMethod::RatioLinear, shadow(self.shadow_large)),
-                _ => (ChromaMethod::Lattice, shadow(self.shadow_four_color)),
-            }
-        } else {
-            match mode {
-                Mode::Classic => (ChromaMethod::LumaGuided, None),
-                _ => (ChromaMethod::Ratio, None),
-            }
-        };
+        let method = self.method(mode);
         let linear = matches!(method, ChromaMethod::RatioLinear | ChromaMethod::Lattice);
         CameraParams {
             method,
@@ -344,7 +308,9 @@ impl SensorParams {
             chroma_floor: self.chroma_floor,
             chroma_offset: if linear { self.black } else { 96.0 },
             black: self.black,
-            shadow_chroma,
+            shadow_chroma: self
+                .four_color
+                .then(|| ShadowChroma::new(self.black, white_balance)),
         }
     }
 }
