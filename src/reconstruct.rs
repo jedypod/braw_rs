@@ -87,6 +87,28 @@ pub struct ShadowChroma {
     pub target1: f32,
 }
 
+impl ShadowChroma {
+    /// The shadow stage of a four-colour sensor with black level `black`,
+    /// for a frame developed with white-balance gains `white_balance`
+    /// (camera R, G, B multipliers, such as [`crate::color::Pipeline`]'s
+    /// `gains`). The targets are the colour differences, per unit luma, of
+    /// the camera RGB that the gains turn into neutral grey, so shadows
+    /// fade towards the developed white.
+    pub fn new(black: f32, white_balance: [f64; 3]) -> ShadowChroma {
+        let [r, g, b] = white_balance.map(|v| 1.0 / v as f32);
+        let sum = r + g + b;
+        ShadowChroma {
+            black,
+            start: 0.0,
+            slope: 0.02,
+            offset: 0.5,
+            gain: -0.5,
+            target0: 1.5 * (b - g) / sum,
+            target1: 1.5 * (r - g) / sum,
+        }
+    }
+}
+
 /// Sensor-family parameters needed to turn coded planes into linear RGB.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CameraParams {
@@ -1389,6 +1411,34 @@ fn ratio_planes(
 #[allow(clippy::excessive_precision)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shadow_targets_follow_the_white_balance() {
+        let grey = ShadowChroma::new(512.0, [1.0; 3]);
+        assert_eq!((grey.target0, grey.target1), (0.0, 0.0));
+        // expected targets of two frames, bit for bit, from their gains
+        for (gains, targets) in [
+            (
+                [0x401d01ff, 0x3f800000, 0x3f8b97b0],
+                [0xbd5b7e88, 0xbec3b607],
+            ),
+            (
+                [0x401b2228, 0x3f800000, 0x3f82377d],
+                [0xbc2ea5a0, 0xbebc55f9],
+            ),
+        ] {
+            let sc = ShadowChroma::new(512.0, gains.map(|g| f64::from(f32::from_bits(g))));
+            assert_eq!(
+                [sc.target0.to_bits(), sc.target1.to_bits()],
+                targets,
+                "{gains:x?}"
+            );
+            assert_eq!(
+                (sc.black, sc.start, sc.slope, sc.offset, sc.gain),
+                (512.0, 0.0, 0.02, 0.5, -0.5)
+            );
+        }
+    }
 
     #[test]
     fn guided_part_matches_plain_average_on_flat_luma() {
