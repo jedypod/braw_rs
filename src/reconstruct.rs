@@ -11,8 +11,9 @@
 //! The parameters of the sensor family are in [`CameraParams`]; known
 //! cameras are listed in [`crate::camera`].
 
-use crate::decoder::Frame;
+use crate::decoder::{Frame, PlaneSizes};
 use crate::error::{Error, Result};
+use crate::scale::Scale;
 
 /// How the half-resolution colour differences are brought to full resolution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -497,7 +498,10 @@ fn upsample_ratio(
 
 // ---------------------------------------------------------------- lattice
 
-fn axis(n: usize, c: f64) -> Vec<(isize, f64, f64)> {
+/// Per position along an axis of `n` samples, the first lattice neighbour
+/// (index into the half-size plane, unclamped) and the bilinear weights of
+/// it and the next, for samples centred at `c` within their 2x2 cell.
+pub(crate) fn axis(n: usize, c: f64) -> Vec<(isize, f64, f64)> {
     (0..n)
         .map(|i| {
             let t = (i as f64 - c) / 2.0;
@@ -559,7 +563,16 @@ fn linearise_chroma(p: &CameraParams, c: f32) -> f32 {
 /// decoded at `1/f` of the full size averages `f` full-size samples per axis,
 /// which moves the sample to `((f - 1)/2 + c) / f`.
 pub fn lattice_centres(frame: &Frame, p: &CameraParams) -> [(f64, f64); 2] {
-    let (n, d) = frame.scale.ratio(frame.header.mode);
+    centres(frame.header.mode, frame.scale, p)
+}
+
+/// [`lattice_centres`] of a frame of codec mode `mode` decoded at `scale`.
+pub(crate) fn centres(
+    mode: crate::header::Mode,
+    scale: Scale,
+    p: &CameraParams,
+) -> [(f64, f64); 2] {
+    let (n, d) = scale.ratio(mode);
     let f = d as f64 / n as f64;
     let at = |c: f64| ((f - 1.0) / 2.0 + c) / f;
     if p.method == ChromaMethod::Lattice {
@@ -636,8 +649,58 @@ fn linear_luma(frame: &Frame, p: &CameraParams, yk: &mut PlaneF) -> PlaneF {
     })
 }
 
-fn reduced_size_chroma(frame: &Frame) -> bool {
-    (frame.chroma_width, frame.chroma_height) == (frame.width(), frame.height())
+/// The interpolation [`interpolate`] runs on a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Path {
+    /// Classic layout at a reduced scale: the colour differences already
+    /// have the luma size and are used as they are (code values).
+    Direct,
+    /// [`ChromaMethod::LumaGuided`] at the full scale.
+    Guided,
+    /// [`ChromaMethod::Ratio`] at the full scale.
+    Ratio,
+    /// [`ChromaMethod::RatioLinear`] at the full scale.
+    RatioLinear,
+    /// Lattice interpolation: four-colour cameras at any scale and the
+    /// colour-ratio cameras at reduced scales; linear light unless the
+    /// method is [`ChromaMethod::Ratio`].
+    Lattice {
+        /// Whether the planes are linearised first.
+        linear: bool,
+    },
+}
+
+/// The interpolation for planes of `sizes` decoded at `scale` with the
+/// parameters `p`, or the error [`interpolate`] returns for them.
+pub(crate) fn path(sizes: PlaneSizes, scale: Scale, p: &CameraParams) -> Result<Path> {
+    let (w, h) = sizes.luma;
+    let linear = p.linear_input();
+    let reduced_classic = sizes.chroma == sizes.luma;
+    let reduced = scale != Scale::Full;
+    if reduced_classic && linear {
+        return Err(Error::InvalidArgument(
+            "full-size chroma planes with a linear-light method",
+        ));
+    }
+    if !reduced_classic && sizes.chroma != (w / 2, h / 2) {
+        return Err(Error::InvalidArgument(
+            "chroma planes are neither half nor full luma size",
+        ));
+    }
+    if !reduced_classic && reduced && p.method == ChromaMethod::LumaGuided {
+        return Err(Error::InvalidArgument(
+            "luma-guided reconstruction of a reduced frame with half-size chroma",
+        ));
+    }
+    Ok(match (p.method, reduced_classic, reduced) {
+        (_, true, _) => Path::Direct,
+        (ChromaMethod::LumaGuided, _, _) => Path::Guided,
+        (ChromaMethod::Ratio, _, false) => Path::Ratio,
+        (ChromaMethod::RatioLinear, _, false) => Path::RatioLinear,
+        (method, _, _) => Path::Lattice {
+            linear: method != ChromaMethod::Ratio,
+        },
+    })
 }
 
 /// Bring the colour differences of `frame` to full resolution with the
@@ -662,56 +725,36 @@ pub fn interpolate(frame: &Frame, p: &CameraParams) -> Result<Planes> {
 pub fn interpolate_into(frame: &Frame, p: &CameraParams, out: &mut Planes) -> Result<()> {
     let (w, h) = Planes::size_for(frame);
     let (hw, hh) = (w / 2, h / 2);
-    let linear = p.linear_input();
-    let reduced_classic = reduced_size_chroma(frame);
-    let reduced = frame.scale != crate::scale::Scale::Full;
-    if reduced_classic && linear {
-        return Err(Error::InvalidArgument(
-            "full-size chroma planes with a linear-light method",
-        ));
-    }
-    if !reduced_classic && (frame.chroma_width, frame.chroma_height) != (hw, hh) {
-        return Err(Error::InvalidArgument(
-            "chroma planes are neither half nor full luma size",
-        ));
-    }
-    if !reduced_classic && reduced && p.method == ChromaMethod::LumaGuided {
-        return Err(Error::InvalidArgument(
-            "luma-guided reconstruction of a reduced frame with half-size chroma",
-        ));
-    }
-    out.linear = linear;
+    let path = path(frame.sizes(), frame.scale, p)?;
+    out.linear = p.linear_input();
     let Planes { luma, c0, c1, .. } = out;
     for plane in [&mut *luma, &mut *c0, &mut *c1] {
         plane.reset(w, h);
     }
     let codes = |v: &[i16]| map(v, |&v| v as f32);
     let luma_codes = |luma: &mut PlaneF| map_into(&frame.luma, &mut luma.data, |&y| y as f32);
-    // Classic layout at a reduced scale: the colour differences already have
-    // the luma size and are used as they are.
-    if reduced_classic {
-        luma_codes(luma);
-        map_into(&frame.chroma[0], &mut c0.data, |&v| v as f32);
-        map_into(&frame.chroma[1], &mut c1.data, |&v| v as f32);
-        return Ok(());
-    }
     let (s0, s1) = phase_sites(p.phase);
     let linearised = |v: &[i16]| map(v, |&v| linearise_chroma(p, v as f32));
-    match (p.method, reduced) {
-        (ChromaMethod::LumaGuided, _) => {
+    match path {
+        Path::Direct => {
+            luma_codes(luma);
+            map_into(&frame.chroma[0], &mut c0.data, |&v| v as f32);
+            map_into(&frame.chroma[1], &mut c1.data, |&v| v as f32);
+        }
+        Path::Guided => {
             let thr = p.chroma_floor as i32;
             upsample_guided(&frame.luma, w, h, &frame.chroma[0], s0, thr, c0);
             upsample_guided(&frame.luma, w, h, &frame.chroma[1], s1, thr, c1);
             luma_codes(luma);
         }
-        (ChromaMethod::Ratio, false) => {
+        Path::Ratio => {
             let (off, flo) = (p.chroma_offset as i32, p.chroma_floor as i32);
             let yw = map_plane(&frame.luma, w, h, |&y| (y as i32 - off).max(flo) as f32);
             let (cs0, cs1) = (codes(&frame.chroma[0]), codes(&frame.chroma[1]));
             ratio_planes(&yw, &cs0, &cs1, hw, hh, s0, s1, c0, c1, [false; 2]);
             luma_codes(luma);
         }
-        (ChromaMethod::RatioLinear, false) => {
+        Path::RatioLinear => {
             let yw = linear_luma(frame, p, luma);
             let (cs0, cs1) = (linearised(&frame.chroma[0]), linearised(&frame.chroma[1]));
             ratio_planes(&yw, &cs0, &cs1, hw, hh, s0, s1, c0, c1, [false; 2]);
@@ -719,9 +762,9 @@ pub fn interpolate_into(frame: &Frame, p: &CameraParams, out: &mut Planes) -> Re
         // Colour-ratio cameras at a reduced scale, and four-colour cameras at
         // any scale: lattice interpolation, in code values for the ratio
         // method and in linear light otherwise.
-        (method, _) => {
+        Path::Lattice { linear } => {
             let [k0, k1] = lattice_centres(frame, p);
-            let (yw, cs0, cs1) = if method == ChromaMethod::Ratio {
+            let (yw, cs0, cs1) = if !linear {
                 let yw = map_plane(&frame.luma, w, h, |&y| {
                     (y as f32 - p.chroma_offset).max(p.chroma_floor)
                 });
