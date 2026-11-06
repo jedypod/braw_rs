@@ -96,3 +96,70 @@ fn staged_reconstruction_equals_one_shot() {
         );
     }
 }
+
+/// Reused planes and caller buffers give the same RGB as the allocating
+/// forms, across frames of different sizes and methods, and the planar
+/// output holds the same values as the interleaved one.
+#[test]
+fn buffer_reuse_and_planar_output_match() {
+    use braw_rs::reconstruct::{
+        convert_into, convert_planar, convert_planar_into, interpolate_into, reconstruct_into,
+    };
+    use braw_rs::{Planes, Rgb, RgbPlanes};
+    let Some(dir) = std::env::var_os("BRAW_FIXTURES").map(PathBuf::from) else {
+        eprintln!("BRAW_FIXTURES not set; skipping");
+        return;
+    };
+    let idx = std::fs::read_to_string(dir.join("process/INDEX.txt")).unwrap();
+    let mut planes = Planes::default();
+    let mut out: Vec<f32> = Vec::new();
+    let mut planar: [Vec<f32>; 3] = Default::default();
+    let mut seen = Vec::new();
+    for line in idx.lines() {
+        let name = line.split_whitespace().next().unwrap();
+        let p = P(std::fs::read(dir.join(format!("process/{name}.P.bin"))).unwrap());
+        let cp = params(&p);
+        if desqueeze_2x(&p) || seen.contains(&cp.method) {
+            continue;
+        }
+        seen.push(cp.method);
+        let sample = std::fs::read(dir.join(format!("{name}.frame"))).unwrap();
+        let frame = braw_rs::decode_frame(&sample).unwrap();
+        let crop = crop(&p);
+        let expect = reconstruct(&frame, &cp, crop).unwrap();
+
+        // the same planes, reused from the previous frame
+        interpolate_into(&frame, &cp, &mut planes).unwrap();
+        assert_eq!((planes.width(), planes.height()), Planes::size_for(&frame));
+        let n = Rgb::len_for(crop);
+        assert!(convert_into(&planes, &cp, crop, &mut vec![0.0; n - 1]).is_err());
+        // a buffer larger than needed: the tail is left alone
+        out.resize(n.max(out.len()) + 7, -1.0);
+        out[n..].fill(-1.0);
+        convert_into(&planes, &cp, crop, &mut out).unwrap();
+        assert!(out[..n] == expect.data[..], "{name}: reused planes differ");
+        assert!(
+            out[n..].iter().all(|&v| v == -1.0),
+            "{name}: wrote past the crop"
+        );
+        out[..n].fill(0.0);
+        reconstruct_into(&frame, &cp, crop, &mut out).unwrap();
+        assert!(
+            out[..n] == expect.data[..],
+            "{name}: reconstruct_into differs"
+        );
+
+        let m = RgbPlanes::len_for(crop);
+        for plane in &mut planar {
+            plane.resize(m, 0.0);
+        }
+        let [r, g, b] = &mut planar;
+        convert_planar_into(&planes, &cp, crop, [r, g, b]).unwrap();
+        let split = expect.to_planar();
+        assert!(split.planes == planar, "{name}: planar output differs");
+        assert!(convert_planar(&planes, &cp, crop).unwrap() == split);
+        let mut short = vec![0.0; m - 1];
+        let [r, g, _] = &mut planar;
+        assert!(convert_planar_into(&planes, &cp, crop, [r, g, &mut short]).is_err());
+    }
+}
