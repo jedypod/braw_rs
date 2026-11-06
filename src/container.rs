@@ -725,12 +725,20 @@ fn sample_table(trak: &[u8], file_len: u64) -> Result<SampleTable> {
 /// [`Clip::sample_location`], from any reader of the clip's bytes. With one
 /// reader per thread this reads frames in parallel (see
 /// [`Clip::read_frame`]). A sample that runs past the end of the data is
-/// an I/O error.
+/// [`Error::Truncated`], checked before anything is allocated.
 pub fn read_sample<R: Read + Seek + ?Sized>(
     reader: &mut R,
     location: (u64, usize),
 ) -> Result<Vec<u8>> {
     let (offset, size) = location;
+    let available = reader.seek(SeekFrom::End(0))?.saturating_sub(offset);
+    if size as u64 > available {
+        return Err(Error::Truncated {
+            what: "frame sample",
+            needed: size,
+            available: usize::try_from(available).unwrap_or(usize::MAX),
+        });
+    }
     reader.seek(SeekFrom::Start(offset))?;
     let mut buf = vec![0u8; size];
     reader.read_exact(&mut buf)?;
