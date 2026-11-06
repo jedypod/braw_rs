@@ -66,3 +66,61 @@ fn decodes_match_expected() {
     }
     assert!(failures.is_empty(), "mismatching clips: {failures:?}");
 }
+
+/// A decode without deblocking, finished by `decoder::deblock`, equals the
+/// default decode: once per codec mode at the full scale, and at the half
+/// scale of the large layout, the other deblocked scale.
+#[test]
+fn deferred_deblocking_equals_one_shot() {
+    use braw_rs::decoder::{DecodeOptions, deblock, decode_frame_with};
+    use braw_rs::{Mode, Scale};
+    let Some(dir) = fixtures() else {
+        eprintln!("BRAW_FIXTURES not set; skipping");
+        return;
+    };
+    let off = DecodeOptions { deblock: false };
+    let mut seen: Vec<Mode> = Vec::new();
+    for name in names(&dir) {
+        let sample = std::fs::read(dir.join(format!("{name}.frame"))).unwrap();
+        let frame = braw_rs::decode_frame(&sample).unwrap();
+        let mode = frame.header.mode;
+        if seen.contains(&mode) {
+            continue;
+        }
+        seen.push(mode);
+        eprintln!("{name}: {mode:?}");
+        let scales: &[Scale] = if mode == Mode::Large {
+            &[Scale::Full, Scale::Half]
+        } else {
+            &[Scale::Full]
+        };
+        for &scale in scales {
+            let once = braw_rs::decode_frame_scaled(&sample, scale).unwrap();
+            assert!(once.deblocked);
+            let mut later = decode_frame_with(&sample, scale, &off).unwrap();
+            assert!(
+                !later.deblocked,
+                "{name} {scale:?}: deblocked without being asked"
+            );
+            let raw = later.luma.clone();
+            deblock(&mut later);
+            assert!(later.deblocked);
+            assert!(
+                later.luma == once.luma,
+                "{name} {scale:?}: deferred deblocking differs"
+            );
+            assert!(
+                raw != once.luma,
+                "{name} {scale:?}: deblocking changed nothing"
+            );
+            // deblocking twice is a no-op
+            deblock(&mut later);
+            assert!(later.luma == once.luma);
+        }
+    }
+    // a scale without deblocking comes back finished either way
+    let name = names(&dir).into_iter().next().unwrap();
+    let sample = std::fs::read(dir.join(format!("{name}.frame"))).unwrap();
+    let q = decode_frame_with(&sample, Scale::Quarter, &off).unwrap();
+    assert!(q.deblocked);
+}
