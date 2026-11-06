@@ -193,27 +193,57 @@ fn f64_mul(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
         return f64_zero(s);
     }
     // The 53-bit significands in 16-bit limbs, and their 106-bit product
-    // in 16-bit columns.
+    // in 16-bit columns, each column a sum of at most eight 16-bit halves
+    // of the limb products. Written out rather than looped over arrays,
+    // which would put them in slow local memory.
     let ma = shr64(ua.m, 10u);
     let mb = shr64(ub.m, 10u);
-    var la = array<u32, 4>(ma.x & 65535u, ma.x >> 16u, ma.y & 65535u, ma.y >> 16u);
-    var lb = array<u32, 4>(mb.x & 65535u, mb.x >> 16u, mb.y & 65535u, mb.y >> 16u);
-    var col = array<u32, 9>(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-    for (var i = 0u; i < 4u; i++) {
-        for (var j = 0u; j < 4u; j++) {
-            let p = la[i] * lb[j];
-            col[i + j] += p & 65535u;
-            col[i + j + 1u] += p >> 16u;
-        }
-    }
-    for (var k = 0u; k < 8u; k++) {
-        col[k + 1u] += col[k] >> 16u;
-        col[k] &= 65535u;
-    }
-    let w0 = col[0] | (col[1] << 16u);
-    let w1 = col[2] | (col[3] << 16u);
-    let w2 = col[4] | (col[5] << 16u);
-    let w3 = col[6] | (col[7] << 16u);
+    let a0 = ma.x & 65535u;
+    let a1 = ma.x >> 16u;
+    let a2 = ma.y & 65535u;
+    let a3 = ma.y >> 16u;
+    let b0 = mb.x & 65535u;
+    let b1 = mb.x >> 16u;
+    let b2 = mb.y & 65535u;
+    let b3 = mb.y >> 16u;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p02 = a0 * b2;
+    let p03 = a0 * b3;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let p12 = a1 * b2;
+    let p13 = a1 * b3;
+    let p20 = a2 * b0;
+    let p21 = a2 * b1;
+    let p22 = a2 * b2;
+    let p23 = a2 * b3;
+    let p30 = a3 * b0;
+    let p31 = a3 * b1;
+    let p32 = a3 * b2;
+    let p33 = a3 * b3;
+    let low = 65535u;
+    var c0 = p00 & low;
+    var c1 = (p00 >> 16u) + (p01 & low) + (p10 & low);
+    var c2 = (p01 >> 16u) + (p10 >> 16u) + (p02 & low) + (p11 & low) + (p20 & low);
+    var c3 = (p02 >> 16u) + (p11 >> 16u) + (p20 >> 16u) + (p03 & low) + (p12 & low) + (p21 & low)
+        + (p30 & low);
+    var c4 = (p03 >> 16u) + (p12 >> 16u) + (p21 >> 16u) + (p30 >> 16u) + (p13 & low) + (p22 & low)
+        + (p31 & low);
+    var c5 = (p13 >> 16u) + (p22 >> 16u) + (p31 >> 16u) + (p23 & low) + (p32 & low);
+    var c6 = (p23 >> 16u) + (p32 >> 16u) + (p33 & low);
+    var c7 = p33 >> 16u;
+    c1 += c0 >> 16u;
+    c2 += c1 >> 16u;
+    c3 += c2 >> 16u;
+    c4 += c3 >> 16u;
+    c5 += c4 >> 16u;
+    c6 += c5 >> 16u;
+    c7 += c6 >> 16u;
+    let w0 = (c0 & low) | (c1 << 16u);
+    let w1 = (c2 & low) | (c3 << 16u);
+    let w2 = (c4 & low) | (c5 << 16u);
+    let w3 = (c6 & low) | (c7 << 16u);
     // The product's leading bit is bit 104 or 105; shift it to bit 62.
     let top = (w3 >> 9u) & 1u;
     let k = 10u + top;
@@ -242,12 +272,12 @@ fn f64_div(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
     // then the sticky bit from the remainder.
     var q = vec2<u32>(0u, 0u);
     for (var i = 0u; i < 55u; i++) {
-        q = shl64(q, 1u);
-        if ge64(r, d) {
+        let take = ge64(r, d);
+        if take {
             r = sub64(r, d);
-            q.x |= 1u;
         }
-        r = shl64(r, 1u);
+        q = vec2<u32>((q.x << 1u) | select(0u, 1u, take), (q.y << 1u) | (q.x >> 31u));
+        r = vec2<u32>(r.x << 1u, (r.y << 1u) | (r.x >> 31u));
     }
     let m = shl64(q, 8u);
     let sticky = r.x != 0u || r.y != 0u;
