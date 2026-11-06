@@ -24,6 +24,7 @@ Every state of the image is a value you can stop at:
 | Stage | Type | Produced by |
 | --- | --- | --- |
 | Frame sample | `Vec<u8>` | `Clip::read_frame`, `container::read_sample` |
+| Dequantised coefficients (full scale) | `Coefficients` | `decode_coefficients`, turned into a `Frame` by `decoder::transform` |
 | Coded planes before the tile-boundary deblocking | `Frame` | `decode_frame_with` with `DecodeOptions { deblock: false }` |
 | Coded planes | `Frame` | `decode_frame`, `decode_frame_scaled`, `decoder::deblock` |
 | Interpolated luma and colour differences | `Planes` | `reconstruct::interpolate` |
@@ -101,7 +102,88 @@ scene-linear or Rec.709, or, with `--stage camera|wb|xyz|gamut|clipped`,
 writes that stage of the colour pipeline scene-linear; `--stage planes`
 writes the interpolated luma instead. `--scale` picks a reduced decode
 size, `--no-deblock` skips the deblocking filter, and anamorphic clips
-are desqueezed unless `--no-desqueeze` is given.
+are desqueezed unless `--no-desqueeze` is given; `--gpu` runs the frame
+on the GPU. `examples/bench.rs` (feature `bench`, and `gpu` for
+`--gpu`) times every stage of the decode, reconstruction and colour
+processing of frame samples.
+
+## GPU decoding
+
+The `gpu` feature (off by default) runs the inverse transforms,
+deblocking, reconstruction and colour pipeline on a GPU through
+[wgpu](https://wgpu.rs), with a device the application provides; the
+crate enables no wgpu backend itself. Results stay in GPU buffers for
+the application to use in place:
+
+```rust
+let mut decoder = braw_rs::gpu::GpuDecoder::new(&device);
+let mut developer = braw_rs::gpu::GpuDeveloper::with_pipelines(decoder.pipelines().clone());
+let frame = decoder.decode(&device, &queue, &sample)?;      // GpuFrame: planes on the GPU
+let rgb = developer.develop(&device, &queue, &frame, &params, crop, Some(&pipeline),
+                            braw_rs::gpu::Stage::Encoded)?;  // GpuRgb: three f32 planes
+let planes = rgb.download(&device, &queue)?;                 // RgbPlanes, when needed
+```
+
+`develop_frame` takes a host `Frame` instead (any decode scale), and
+`Stage` stops at camera RGB, white balance, gamut, XYZ or the soft
+clip. Underneath the convenience types, `decode_footprint` and
+`develop_footprint` list every buffer a frame needs (`BufferRequest`:
+size and usage, known from the header before decoding), and
+`GpuPipelines::record_decode` and `record_develop` record into the
+application's encoder with the application's buffers, which may be
+regions of one arena; bindings that are too small, misaligned or lack a
+usage are refused with a `GpuError`. Reconstruction runs in row bands
+(`set_band_rows`, `default_band_rows`) so that the lattice method's
+scratch fits the device's limits.
+
+Entropy decoding stays on the host. A tile is one serial stream: its
+symbols are interleaved over the streams block by block and the DC
+prediction chains through every macroblock of the tile, so a frame
+offers only 100 to 256 independent lanes of work, each 1000 to 2000
+macroblocks long. The host decodes the coefficients (with their noise)
+and the GPU starts from them.
+
+Parity with the host, checked on every fixture frame by `tests/gpu.rs`:
+
+| Stage | Parity |
+| --- | --- |
+| Transform and deblocking (`GpuFrame`) | bit-exact, with and without the boundary deblocking |
+| Camera RGB, at full and half scale, every chroma method | bit-exact |
+| White balance, gamut, XYZ, soft clip | bit-exact |
+| Encoded, linear transfer | bit-exact |
+| Encoded, curved transfers | within 1e-6 (largest measured 7.2e-7) |
+
+The shaders repeat the host's arithmetic operation for operation:
+every product rounded on its own (an XOR with a zero read from a
+storage buffer keeps the compiler from fusing or simplifying across
+operations), divisions corrected to the correctly rounded quotient,
+the host's clamp semantics, and the lattice interpolation, which the
+host runs in double precision, in an exact integer emulation of IEEE
+f64. The transfer functions use the GPU's `pow` and `log`, which are
+not correctly rounded; that is the only stage with a tolerance. The
+per-pixel colour work is single precision on the host too, which makes
+the staged and one-pass colour results equal.
+
+Not on the GPU: entropy decoding, the transforms of the reduced scales
+(their frames are uploaded instead), and the anamorphic desqueeze.
+
+Times on an RTX 3060 and a 32-thread desktop CPU (`examples/bench.rs
+--gpu`, fastest of 7 runs, on a machine shared with other work), in
+ms. GPU times include the uploads and wait for the GPU; "GPU develop"
+reads the planes the GPU decode left on the device.
+
+| Frame | Host decode | GPU decode (host coefficients + GPU transform) | Host interpolate + convert + colour | GPU develop | GPU develop from a host frame | Download of three f32 planes |
+| --- | --- | --- | --- | --- | --- | --- |
+| 4.6K classic | 29 | 24 + 12 | 36 + 20 + 32 | 10 | 15 | 91 |
+| 6K banded | 83 | 41 + 25 | 91 + 34 + 74 | 21 | 32 | 177 |
+| 12K four-colour | 225 | 137 + 47 | 625 + 90 + 207 | 90 | 131 | 372 |
+| 12K large | 698 | 277 + 140 | 835 + 203 + 535 | 114 | 230 | 1026 |
+| 17K large | 554 | 194 + 119 | 575 + 216 + 337 | 140 | 274 | 1059 |
+
+Reading the planes back is the slowest step, which is why the API
+keeps them on the GPU. The coefficient upload is two bytes per coded
+sample (300 MB for a 12K large frame), the same as uploading the
+decoded planes; a sparse upload would shrink it.
 
 ## What is decoded
 
@@ -145,7 +227,8 @@ cameras decode to coded planes; reconstruction needs a
 ## Status and limits
 
 - Tiles decode, and reconstruction and colour processing run, in
-  parallel on rayon (feature `parallel`, on by default). In release mode
+  parallel on rayon (feature `parallel`, on by default), or on a GPU
+  (feature `gpu`, see "GPU decoding"). In release mode
   on a 32-thread desktop CPU a 4.6K frame decodes in about 65 ms,
   reconstructs in 85 ms and colour-processes in 35 ms; a 6K frame takes
   about 130, 180 and 125 ms. A 12K frame (12288x8040) reconstructs in
@@ -167,7 +250,9 @@ cameras decode to coded planes; reconstruction needs a
 
 ## Testing
 
-`cargo test` runs unit tests and synthetic container tests. The
+`cargo test` runs unit tests and synthetic container tests;
+`cargo test --features gpu` adds the GPU tests, which skip when the
+machine has no GPU adapter. The
 bit-exactness and reconstruction tests read fixtures (frame samples with
 their expected decoded planes and processed output) from the directory named by
 `BRAW_FIXTURES`; they are made by tooling outside the repository and the
