@@ -450,6 +450,64 @@ impl Image {
     }
 }
 
+/// The user-facing settings of a colour pipeline, for
+/// [`crate::Camera::pipeline`].
+///
+/// The default is colour science generation 5, 5600 K, tint 0, ISO 800,
+/// no exposure offset, Blackmagic Wide Gamut, Blackmagic Film generation 5,
+/// and the saturation soft clip decided by the camera.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PipelineSettings {
+    /// Colour science generation (the clip's `viewing_bmdgen`). The soft
+    /// clip exists from generation 5 on.
+    pub generation: u8,
+    /// White balance colour temperature, kelvin.
+    pub kelvin: u32,
+    /// White balance tint.
+    pub tint: f32,
+    /// ISO.
+    pub iso: u32,
+    /// Exposure offset, stops.
+    pub exposure: f32,
+    /// Output gamut.
+    pub gamut: Gamut,
+    /// Output transfer function.
+    pub transfer: Transfer,
+    /// Saturation soft clip: `None` lets the camera decide
+    /// ([`soft_clip_enabled`] for the frame's chroma method), `Some(on)`
+    /// forces it. It never applies before generation 5.
+    pub soft_clip: Option<bool>,
+}
+
+impl Default for PipelineSettings {
+    fn default() -> Self {
+        PipelineSettings {
+            generation: 5,
+            kelvin: 5600,
+            tint: 0.0,
+            iso: 800,
+            exposure: 0.0,
+            gamut: Gamut::BlackmagicWide,
+            transfer: Transfer::FilmGen5,
+            soft_clip: None,
+        }
+    }
+}
+
+impl PipelineSettings {
+    /// The default settings with the white balance (kelvin, tint) and ISO
+    /// a frame was recorded with, where its metadata carries them.
+    pub fn from_frame_metadata(meta: &crate::container::FrameMetadata) -> PipelineSettings {
+        let d = PipelineSettings::default();
+        PipelineSettings {
+            kelvin: meta.white_balance_kelvin().unwrap_or(d.kelvin),
+            tint: meta.white_balance_tint().map_or(d.tint, f32::from),
+            iso: meta.iso().unwrap_or(d.iso),
+            ..d
+        }
+    }
+}
+
 /// A configured colour pipeline from linear camera RGB to encoded output.
 ///
 /// [`Pipeline::apply`] runs every stage in one pass. To look at the image
@@ -496,6 +554,10 @@ impl Pipeline {
     /// A pipeline for a known camera. `generation` is the colour science
     /// generation (`viewing_bmdgen`), `exposure` is in stops. Returns `None`
     /// when the camera has no calibration for that generation.
+    ///
+    /// The soft clip is on from generation 5 whatever the recording; see
+    /// [`crate::Camera::pipeline`], which also applies the per-camera rule
+    /// of [`soft_clip_enabled`], for the usual entry point.
     #[allow(clippy::too_many_arguments)]
     pub fn for_camera(
         camera_type: &str,
@@ -507,20 +569,40 @@ impl Pipeline {
         gamut: Gamut,
         transfer: Transfer,
     ) -> Option<Pipeline> {
-        let cc = calibration(camera_type, generation)?;
-        let black = crate::camera::sensor(camera_type)
-            .map(|s| s.black as f64)
-            .unwrap_or(0.0);
-        Some(Pipeline::from_calibration(
-            cc,
-            black,
+        let settings = PipelineSettings {
+            generation,
             kelvin,
             tint,
             iso,
             exposure,
             gamut,
             transfer,
-            generation >= 5,
+            soft_clip: Some(true),
+        };
+        Pipeline::from_settings(camera_type, &settings, true)
+    }
+
+    /// The pipeline of `settings` for a camera, with the soft clip on when
+    /// `soft_clip` is set and the generation has one.
+    pub(crate) fn from_settings(
+        camera_type: &str,
+        s: &PipelineSettings,
+        soft_clip: bool,
+    ) -> Option<Pipeline> {
+        let cc = calibration(camera_type, s.generation)?;
+        let black = crate::camera::sensor(camera_type)
+            .map(|s| s.black as f64)
+            .unwrap_or(0.0);
+        Some(Pipeline::from_calibration(
+            cc,
+            black,
+            s.kelvin,
+            s.tint,
+            s.iso,
+            s.exposure,
+            s.gamut,
+            s.transfer,
+            soft_clip && s.generation >= 5,
         ))
     }
 

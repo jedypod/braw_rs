@@ -41,10 +41,12 @@ pub mod noise;
 pub mod quant;
 pub mod reconstruct;
 pub mod scale;
+pub mod setup;
 #[allow(clippy::unreadable_literal, clippy::excessive_precision)]
 pub mod tables;
 pub mod tile;
 
+pub use color::PipelineSettings;
 pub use container::{Clip, ClipMetadata, FrameMetadata, MetaValue};
 pub use decoder::{
     DecodeOptions, Frame, PlaneSizes, decode_frame, decode_frame_scaled, decode_frame_with,
@@ -57,6 +59,7 @@ pub use reconstruct::{
     reconstruct_desqueezed,
 };
 pub use scale::Scale;
+pub use setup::Camera;
 
 /// QuickTime sample description FourCCs of Blackmagic RAW video tracks.
 pub const FOURCCS: [&[u8; 4]; 2] = [b"brxq", b"brvn"];
