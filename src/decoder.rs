@@ -39,6 +39,11 @@ pub struct Frame {
     /// Tiles `(col, row)` whose streams ended early; their remaining
     /// macroblocks hold zeros.
     pub incomplete_tiles: Vec<(u32, u32)>,
+    /// Whether the luma plane is in its final, deblocked state: `true`
+    /// after deblocking and at the scales that have none, `false` for a
+    /// frame decoded with [`DecodeOptions::deblock`] off at a scale that
+    /// is deblocked. [`deblock()`] finishes such a frame.
+    pub deblocked: bool,
 }
 
 impl Frame {
@@ -53,6 +58,23 @@ impl Frame {
     }
 }
 
+/// Options of a decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeOptions {
+    /// Apply the in-loop deblocking filter to the luma plane (default
+    /// `true`). With `false` the frame holds the luma as it leaves the
+    /// inverse transform, with [`Frame::deblocked`] unset; [`deblock()`]
+    /// applies the filter later, with the same result as a decode with
+    /// `true`.
+    pub deblock: bool,
+}
+
+impl Default for DecodeOptions {
+    fn default() -> Self {
+        DecodeOptions { deblock: true }
+    }
+}
+
 /// Decode one frame sample (a QuickTime sample of the video track) at full scale.
 pub fn decode_frame(sample: &[u8]) -> Result<Frame> {
     decode_frame_scaled(sample, Scale::Full)
@@ -60,8 +82,13 @@ pub fn decode_frame(sample: &[u8]) -> Result<Frame> {
 
 /// Decode one frame sample at `scale`.
 pub fn decode_frame_scaled(sample: &[u8], scale: Scale) -> Result<Frame> {
+    decode_frame_with(sample, scale, &DecodeOptions::default())
+}
+
+/// Decode one frame sample at `scale` with explicit options.
+pub fn decode_frame_with(sample: &[u8], scale: Scale, options: &DecodeOptions) -> Result<Frame> {
     let fs = header::split_sample(sample)?;
-    decode_picture_scaled(fs.picture, scale)
+    decode_picture_with(fs.picture, scale, options)
 }
 
 /// Decode a coded picture (the `braw` atom of a frame sample) at full scale.
@@ -71,6 +98,11 @@ pub fn decode_picture(picture: &[u8]) -> Result<Frame> {
 
 /// Decode a coded picture at `scale`.
 pub fn decode_picture_scaled(picture: &[u8], scale: Scale) -> Result<Frame> {
+    decode_picture_with(picture, scale, &DecodeOptions::default())
+}
+
+/// Decode a coded picture at `scale` with explicit options.
+pub fn decode_picture_with(picture: &[u8], scale: Scale, options: &DecodeOptions) -> Result<Frame> {
     let h = header::parse_header(picture)?;
     let scale = scale.effective(h.mode);
     let picture = &picture[..h.atom_len.min(picture.len())];
@@ -80,11 +112,7 @@ pub fn decode_picture_scaled(picture: &[u8], scale: Scale) -> Result<Frame> {
         h.noise_chroma,
         h.mode == header::Mode::Classic,
     );
-    let weights: Weights = if h.side_codes {
-        h.deblock_weights
-    } else {
-        FIXED_WEIGHTS
-    };
+    let weights = deblock_weights(&h);
     let ctx = FrameContext {
         header: &h,
         quant: &quant,
@@ -107,9 +135,7 @@ pub fn decode_picture_scaled(picture: &[u8], scale: Scale) -> Result<Frame> {
     let mut luma = vec![0u16; lw * lh];
     let mut chroma = [vec![0i16; cw * ch], vec![0i16; cw * ch]];
     let sb = h.side_bytes();
-    let full = scale == Scale::Full;
-    // the full scale, and the half scale of the large layout, are deblocked
-    let deblocked = full || (h.mode == header::Mode::Large && scale == Scale::Half);
+    let deblocked = has_deblocking(&h, scale);
     let mut side = vec![0xffu8; if deblocked { mbs_x * mbs_y * sb } else { 0 }];
     let mut incomplete = Vec::new();
     // first macroblock column of each tile column
@@ -153,24 +179,8 @@ pub fn decode_picture_scaled(picture: &[u8], scale: Scale) -> Result<Frame> {
             incomplete.push((t.col, t.row));
         }
     }
-    if deblocked {
-        let mut plane = Plane {
-            y: &mut luma,
-            stride: lw,
-        };
-        let codes = SideCodes {
-            data: &side,
-            mbs_x,
-            bytes_per_mb: sb,
-        };
-        if full {
-            deblock::frame(&mut plane, &codes, &weights, &h);
-        } else {
-            deblock::frame_large(&mut plane, &codes, &weights, &h, 16);
-        }
-    }
     incomplete.sort_unstable();
-    Ok(Frame {
+    let mut frame = Frame {
         header: h,
         scale,
         luma,
@@ -181,7 +191,69 @@ pub fn decode_picture_scaled(picture: &[u8], scale: Scale) -> Result<Frame> {
         chroma_height: ch,
         side,
         incomplete_tiles: incomplete,
-    })
+        deblocked: !deblocked,
+    };
+    if options.deblock {
+        deblock(&mut frame);
+    }
+    Ok(frame)
+}
+
+/// The deblocking weights of a picture: from the header when it carries
+/// side codes, the fixed set otherwise.
+fn deblock_weights(h: &FrameHeader) -> Weights {
+    if h.side_codes {
+        h.deblock_weights
+    } else {
+        FIXED_WEIGHTS
+    }
+}
+
+/// Whether the luma of a picture decoded at `scale` is deblocked: at the
+/// full scale, and at the half scale of the large layout.
+fn has_deblocking(h: &FrameHeader, scale: Scale) -> bool {
+    scale == Scale::Full || (h.mode == header::Mode::Large && scale == Scale::Half)
+}
+
+/// Apply the in-loop deblocking filter to a frame decoded with
+/// [`DecodeOptions::deblock`] off, leaving it as a default decode would
+/// have returned it, and set [`Frame::deblocked`]. Does nothing to a frame
+/// that is already deblocked or decoded at a scale without deblocking.
+///
+/// This lets a consumer look at the luma before and after the filter:
+///
+/// ```no_run
+/// # let sample: Vec<u8> = Vec::new();
+/// use braw_rs::decoder::{DecodeOptions, decode_frame_with, deblock};
+/// let options = DecodeOptions { deblock: false };
+/// let mut frame = decode_frame_with(&sample, braw_rs::Scale::Full, &options).unwrap();
+/// let before = frame.luma.clone();
+/// deblock(&mut frame);
+/// assert!(frame.deblocked);
+/// # let _ = before;
+/// ```
+pub fn deblock(frame: &mut Frame) {
+    if frame.deblocked || !has_deblocking(&frame.header, frame.scale) {
+        frame.deblocked = true;
+        return;
+    }
+    let h = &frame.header;
+    let weights = deblock_weights(h);
+    let mut plane = Plane {
+        y: &mut frame.luma,
+        stride: frame.luma_width,
+    };
+    let codes = SideCodes {
+        data: &frame.side,
+        mbs_x: h.mbs_x() as usize,
+        bytes_per_mb: h.side_bytes(),
+    };
+    if frame.scale == Scale::Full {
+        deblock::frame(&mut plane, &codes, &weights, h);
+    } else {
+        deblock::frame_large(&mut plane, &codes, &weights, h, 16);
+    }
+    frame.deblocked = true;
 }
 
 #[cfg(feature = "parallel")]

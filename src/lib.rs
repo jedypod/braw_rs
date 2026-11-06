@@ -47,7 +47,8 @@ pub mod tile;
 
 pub use container::{Clip, ClipMetadata, FrameMetadata, MetaValue};
 pub use decoder::{
-    Frame, decode_frame, decode_frame_scaled, decode_picture, decode_picture_scaled,
+    DecodeOptions, Frame, decode_frame, decode_frame_scaled, decode_frame_with, decode_picture,
+    decode_picture_scaled, decode_picture_with,
 };
 pub use error::{Error, Result};
 pub use header::{FrameHeader, Mode};
