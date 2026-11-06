@@ -565,6 +565,13 @@ impl FrameMetadata {
     pub fn nd_filter(&self) -> Option<f32> {
         self.f32_of(b"innd")
     }
+
+    /// Analog gain of the frame (`agpf`), which selects the sensor's
+    /// companding curve; clips whose gain does not change carry it in the
+    /// clip metadata as well ([`ClipMetadata::analog_gain`]).
+    pub fn analog_gain(&self) -> Option<f32> {
+        self.f32_of(b"agpf")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -600,6 +607,27 @@ fn track_kind(trak: &[u8]) -> Result<Option<([u8; 4], [u8; 4])>> {
         return Err(Error::NotBraw("video track has no sample description"));
     }
     Ok(Some((handler, fourcc(stsd, 12, "stsd atom")?)))
+}
+
+/// The calibration variant of a video track: the `ctrn` child of its
+/// first sample description, after the 78 bytes of the visual sample
+/// entry; 1 when there is none.
+fn calibration_variant(trak: &[u8]) -> Result<u32> {
+    let Some(mdia) = child(trak, b"mdia")? else {
+        return Ok(1);
+    };
+    let stsd = child(stbl_of(mdia)?, b"stsd")?.ok_or(Error::NotBraw("video track has no stsd"))?;
+    let size = be_u32(stsd, 8, "sample description")? as usize;
+    let Some(entry) = stsd.get(8..8usize.saturating_add(size)) else {
+        return Ok(1);
+    };
+    let Some(extensions) = entry.get(86..) else {
+        return Ok(1);
+    };
+    match child(extensions, b"ctrn")? {
+        Some(ctrn) => be_u32(ctrn, 0, "ctrn atom"),
+        None => Ok(1),
+    }
 }
 
 fn stbl_of(mdia: &[u8]) -> Result<&[u8]> {
@@ -752,6 +780,7 @@ pub struct Clip {
     path: Option<PathBuf>,
     len: u64,
     fourcc: [u8; 4],
+    variant: u32,
     table: SampleTable,
     metadata: ClipMetadata,
 }
@@ -858,6 +887,7 @@ impl Clip {
             None => return Err(Error::NotBraw("no brxq video track")),
         };
         let table = sample_table(trak, len)?;
+        let variant = calibration_variant(trak)?;
 
         // Clip metadata: moov/meta, else moov/udta/meta.
         let mut metadata = ClipMetadata::default();
@@ -877,6 +907,7 @@ impl Clip {
             path: None,
             len,
             fourcc,
+            variant,
             table,
             metadata,
         })
@@ -911,6 +942,15 @@ impl Clip {
     /// Sample description format of the video track (normally `brxq`).
     pub fn fourcc(&self) -> [u8; 4] {
         self.fourcc
+    }
+
+    /// Which of its camera's calibrations a clip was recorded with (the
+    /// `ctrn` atom of the video sample description), 1 when the clip does
+    /// not say. Some cameras have several sets of sensor parameters and
+    /// colour calibrations under one `camera_type`; this selects one
+    /// ([`crate::Camera::from_clip`]).
+    pub fn calibration_variant(&self) -> u32 {
+        self.variant
     }
 
     /// Clip-level metadata.
@@ -1047,6 +1087,7 @@ mod tests {
                 &atom(b"expo", &(-1.5f32).to_be_bytes()),
                 &atom(b"shtv", &shtv),
                 &atom(b"innd", &4.0f32.to_be_bytes()),
+                &atom(b"agpf", &1.2599211f32.to_be_bytes()),
             ]),
         );
         cat(&[&bmdf, b"braw", &[0xAB; 20]])
@@ -1054,12 +1095,21 @@ mod tests {
 
     /// Builds a small clip: `wide`, `mdat` with two samples, `moov`.
     fn build(itunes_meta_in_udta: bool) -> (Vec<u8>, Vec<Vec<u8>>) {
+        build_with(itunes_meta_in_udta, None)
+    }
+
+    /// [`build`] with a `ctrn` atom in the sample description when given.
+    fn build_with(itunes_meta_in_udta: bool, ctrn: Option<u32>) -> (Vec<u8>, Vec<Vec<u8>>) {
         let samples = vec![sample(5600, -7, 800), sample(3200, 3, 1600)];
         let wide = atom(b"wide", &[]);
         let mdat = atom(b"mdat", &samples.concat());
         let first = (wide.len() + 8) as u32;
 
-        let entry = atom(b"brxq", &[0; 70]);
+        let entry = match ctrn {
+            // the full visual sample entry, then its extensions
+            Some(v) => atom(b"brxq", &cat(&[&[0; 78], &atom(b"ctrn", &v.to_be_bytes())])),
+            None => atom(b"brxq", &[0; 70]),
+        };
         let stsd = atom(b"stsd", &cat(&[&u32s(&[0, 1]), &entry]));
         let stts = atom(b"stts", &u32s(&[0, 1, 2, 1001]));
         let stsc = atom(b"stsc", &u32s(&[0, 1, 1, 2, 1]));
@@ -1315,5 +1365,31 @@ mod tests {
             Clip::from_reader(Cursor::new(Vec::new())),
             Err(Error::NotBraw(_))
         ));
+    }
+
+    #[test]
+    fn calibration_variant_comes_from_the_sample_description() {
+        let (file, _) = build(false);
+        assert_eq!(
+            Clip::from_reader(Cursor::new(file))
+                .unwrap()
+                .calibration_variant(),
+            1
+        );
+        let (file, _) = build_with(false, Some(2));
+        assert_eq!(
+            Clip::from_reader(Cursor::new(file))
+                .unwrap()
+                .calibration_variant(),
+            2
+        );
+    }
+
+    #[test]
+    fn frame_analog_gain() {
+        let fm = FrameMetadata::parse(&sample(5600, 0, 800))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fm.analog_gain(), Some(1.2599211));
     }
 }
