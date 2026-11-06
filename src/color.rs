@@ -258,8 +258,28 @@ pub fn white_balance_gains(cc: &CameraColor, kelvin: f32, tint: f32) -> [f64; 3]
 /// falling back to the generation-5 calibration when the camera has none
 /// for `generation`.
 pub fn calibration(camera_type: &str, generation: u8) -> Option<&'static CameraColor> {
-    camera_color::camera_color(camera_type, generation)
-        .or_else(|| camera_color::camera_color(camera_type, 5))
+    calibration_variant(camera_type, 1, generation)
+}
+
+/// [`calibration`] of calibration variant `variant`
+/// ([`crate::Clip::calibration_variant`]). A `camera_type` the colour
+/// table does not list under its own name, but which names a known sensor
+/// (one of its aliases), takes the calibration of the sensor's name.
+pub fn calibration_variant(
+    camera_type: &str,
+    variant: u32,
+    generation: u8,
+) -> Option<&'static CameraColor> {
+    let variant = u8::try_from(variant).ok()?;
+    let lookup = |name: &str| {
+        camera_color::camera_color_variant(name, variant, generation)
+            .or_else(|| camera_color::camera_color_variant(name, variant, 5))
+    };
+    lookup(camera_type).or_else(|| {
+        crate::camera::sensor(camera_type, u32::from(variant))
+            .and_then(|s| s.camera_type)
+            .and_then(lookup)
+    })
 }
 
 /// Matrix from white-balanced camera RGB to CIE XYZ (D65 white): the
@@ -653,18 +673,19 @@ impl Pipeline {
             transfer,
             soft_clip: Some(true),
         };
-        Pipeline::from_settings(camera_type, &settings, true)
+        Pipeline::from_settings(camera_type, 1, &settings, true)
     }
 
-    /// The pipeline of `settings` for a camera, with the soft clip on when
-    /// `soft_clip` is set and the generation has one.
+    /// The pipeline of `settings` for a camera and calibration variant, with
+    /// the soft clip on when `soft_clip` is set and the generation has one.
     pub(crate) fn from_settings(
         camera_type: &str,
+        variant: u32,
         s: &PipelineSettings,
         soft_clip: bool,
     ) -> Option<Pipeline> {
-        let cc = calibration(camera_type, s.generation)?;
-        let black = crate::camera::sensor(camera_type)
+        let cc = calibration_variant(camera_type, variant, s.generation)?;
+        let black = crate::camera::sensor(camera_type, variant)
             .map(|s| s.black as f64)
             .unwrap_or(0.0);
         Some(Pipeline::from_calibration(

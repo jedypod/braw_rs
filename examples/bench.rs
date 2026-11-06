@@ -141,6 +141,12 @@ fn bench_decode(sample: &[u8], runs: usize) -> braw_rs::Result<()> {
     Ok(())
 }
 
+/// The analog gain a frame was recorded at.
+fn frame_gain(sample: &[u8], camera: &Camera) -> Result<f32, Box<dyn std::error::Error>> {
+    let meta = FrameMetadata::parse(sample)?;
+    Ok(camera.analog_gain(meta.as_ref(), &braw_rs::ClipMetadata::default()))
+}
+
 /// The colour pipeline of a frame, with its recorded white balance and ISO.
 fn pipeline_for(
     sample: &[u8],
@@ -164,7 +170,7 @@ fn bench_develop(
     let mode = frame.header.mode;
     let pipeline = pipeline_for(sample, frame, camera)?;
     let params = camera
-        .params(mode, pipeline.gains)
+        .params(mode, pipeline.gains, frame_gain(sample, camera)?)
         .ok_or("camera without sensor parameters")?;
     let crop = frame.rect();
     let mut planes = Planes::default();
@@ -215,7 +221,7 @@ fn stats(mut times: Vec<f64>) -> (f64, f64) {
 
 #[cfg(feature = "gpu")]
 mod gpu {
-    use super::{Camera, Frame, Instant, ms, pipeline_for, report};
+    use super::{Camera, Frame, Instant, frame_gain, ms, pipeline_for, report};
     use braw_rs::gpu::{GpuDecoder, GpuDeveloper, Stage};
 
     /// A device with the adapter's limits, or `None` with a message.
@@ -265,7 +271,11 @@ mod gpu {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let pipeline = pipeline_for(sample, frame, camera)?;
         let params = camera
-            .params(frame.header.mode, pipeline.gains)
+            .params(
+                frame.header.mode,
+                pipeline.gains,
+                frame_gain(sample, camera)?,
+            )
             .ok_or("camera without sensor parameters")?;
         let crop = frame.rect();
         let mut decoder = GpuDecoder::new(device);

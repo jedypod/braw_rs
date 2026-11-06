@@ -80,7 +80,10 @@ fn camera_table_matches_parameter_blocks() {
         let picture = braw_rs::header::split_sample(&sample).unwrap().picture;
         let mode = braw_rs::header::parse_header(picture).unwrap().mode;
         let gains = [0x1c0, 0x1c4, 0x1c8].map(|o| f64::from(p.f(o)));
-        let table = fixture.camera().params(mode, gains);
+        let camera = fixture.camera();
+        let frame_meta = braw_rs::FrameMetadata::parse(&sample).unwrap();
+        let gain = camera.analog_gain(frame_meta.as_ref(), &braw_rs::ClipMetadata::default());
+        let table = camera.params(mode, gains, gain);
         if table.as_ref() != Some(&params(&p)) {
             eprintln!("{name} ({}, {mode:?}): {table:?}", fixture.camera_type);
             failures.push(name.to_string());

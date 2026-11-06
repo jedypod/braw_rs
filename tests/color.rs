@@ -47,7 +47,12 @@ fn pipeline_matches_expected_parameters() {
         let iso = fm.iso().unwrap();
         let cc =
             braw_rs::camera_color::camera_color_variant(camera, variant, 5).expect("calibration");
-        let black = braw_rs::camera::sensor(camera).unwrap().black as f64;
+        let sensor = braw_rs::fixtures::find(name)
+            .unwrap()
+            .camera()
+            .sensor()
+            .unwrap();
+        let black = sensor.black as f64;
         let pipe = Pipeline::from_calibration(
             cc,
             black,
@@ -66,7 +71,7 @@ fn pipeline_matches_expected_parameters() {
             "ursacine12k_c032" => braw_rs::Mode::Large,
             _ => braw_rs::Mode::Classic,
         };
-        let method = braw_rs::camera::sensor(camera).unwrap().method(mode);
+        let method = sensor.method(mode);
         assert_eq!(
             braw_rs::color::soft_clip_enabled(camera, method),
             clip_on,

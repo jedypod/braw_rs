@@ -58,8 +58,12 @@ fn load(dir: &std::path::Path) -> Vec<Fixture> {
 
 impl Fixture {
     fn params(&self, frame: &Frame) -> CameraParams {
+        let meta = FrameMetadata::parse(&self.sample).unwrap();
+        let gain = self
+            .camera
+            .analog_gain(meta.as_ref(), &braw_rs::ClipMetadata::default());
         self.camera
-            .params(frame.header.mode, self.pipeline(frame).gains)
+            .params(frame.header.mode, self.pipeline(frame).gains, gain)
             .expect("sensor")
     }
 

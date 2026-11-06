@@ -10,15 +10,18 @@ has been seen in the wild.
 
 ```rust
 let mut clip = braw_rs::Clip::open("clip.braw")?;
-let camera = braw_rs::Camera::from_metadata(clip.metadata());   // looked up once
+let camera = braw_rs::Camera::from_clip(&clip);  // looked up once
 let sample = clip.read_frame(0)?;
 let frame = braw_rs::decode_frame(&sample)?;      // 12-bit luma + two chroma planes
 let mode = frame.header.mode;
-let settings = braw_rs::FrameMetadata::parse(&sample)?
-    .map(|m| braw_rs::PipelineSettings::from_frame_metadata(&m))
+let meta = braw_rs::FrameMetadata::parse(&sample)?;
+let settings = meta
+    .as_ref()
+    .map(braw_rs::PipelineSettings::from_frame_metadata)
     .unwrap_or_default();
 let pipeline = camera.pipeline(mode, &settings).unwrap(); // as-shot colour
-let params = camera.params(mode, pipeline.gains).unwrap();
+let gain = camera.analog_gain(meta.as_ref(), clip.metadata());
+let params = camera.params(mode, pipeline.gains, gain).unwrap();
 let crop = clip.metadata().crop_rect(mode, frame.scale).unwrap_or(frame.rect());
 let rgb = braw_rs::reconstruct_rgb(&frame, &params, crop)?;   // linear camera RGB, f32
 ```
@@ -221,13 +224,20 @@ decoded planes; a sparse upload would shrink it.
   P3-D65 and XYZ gamuts, generation-5 saturation soft clip, and the Blackmagic Film (generation 5), linear,
   Rec.709 and BT.1886 transfer functions.
 
-Cameras with built-in sensor parameters: URSA Mini Pro 4.6K and 4.6K G2,
-Pocket Cinema Camera 4K (and clips written by firmware that reports that
-name), Pocket Cinema Camera 6K and 6K Pro, PYXIS 6K, Cinema Camera 6K,
-PYXIS 12K, URSA Mini Pro 12K and 12K OLPF, URSA Cine 12K LF, URSA Cine
-17K 65, and Panasonic EVA1 clips recorded by an external recorder. Other
-cameras decode to coded planes; reconstruction needs a
-`CameraParams` from the caller.
+Cameras with built-in sensor parameters (`src/camera.rs`, 86 records
+including calibration variants): every Blackmagic camera that records
+Blackmagic RAW (URSA Mini Pro 4.6K/4.6K G2/12K/12K OLPF, URSA Broadcast
+and Broadcast G2, URSA Cine 12K LF/17K 65/Immersive and their 100G
+models, PYXIS 6K/12K, Cinema Camera 6K, Pocket Cinema Camera 4K/6K/6K
+G2/6K Pro, Studio and Micro Studio cameras) and the cameras whose raw
+output Blackmagic recorders write as Blackmagic RAW: Canon EOS C300 Mark
+II, Fujifilm GFX100/GFX100 II/GFX100S/GFX100S II/X-H2/X-H2s/X-S20/X-T5/
+X-T50/X-M5, Leica SL2-S/SL3-S, Nikon Z6/Z6 II/Z7/Z7 II, Panasonic EVA1,
+BGH1, BS1H, G9II, GH5S, GH6, GH7, S1, S1H, S1II, S1IIE, S1RII, S5, S5D,
+S5II, S5IIX, UB10 and UB50, SIGMA fp and fp L, and Z CAM E2, E2-M4,
+E2-F6 and E2-S6. Clips are matched by their `camera_type`, calibration
+variant and analog gain. Other cameras decode to coded planes;
+reconstruction needs a `CameraParams` from the caller.
 
 ## Status and limits
 

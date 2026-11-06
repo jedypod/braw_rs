@@ -3,9 +3,9 @@
 //! the coded picture) cut from a real clip.
 //!
 //! A sample carries no clip metadata, so [`FIXTURES`] records, per frame,
-//! what its source clip's `moov` said: the `camera_type` that selects the
-//! sensor parameters and calibration, the crop, the colour generation, the
-//! anamorphic squeeze and the frame rate. Tests here and in applications
+//! what its source clip said: the `camera_type` and calibration variant
+//! that select the sensor parameters and calibration, the crop, the colour
+//! generation, the anamorphic squeeze and the frame rate. Tests here and in applications
 //! that wrap these frames in a container of their own read the same list,
 //! so a camera is named in one place.
 //!
@@ -24,6 +24,8 @@ pub struct Fixture {
     pub name: &'static str,
     /// The clip's `camera_type`.
     pub camera_type: &'static str,
+    /// The clip's calibration variant ([`crate::Clip::calibration_variant`]).
+    pub variant: u32,
     /// The clip's `manufacturer`.
     pub manufacturer: &'static str,
     /// The clip's `crop_origin`, in coded pixels.
@@ -49,6 +51,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "ump46k",
         camera_type: "Blackmagic URSA Mini Pro 4.6K",
+        variant: 1,
         manufacturer: "Blackmagic Design",
         crop_origin: [16.0, 16.0],
         crop_size: [4608.0, 2592.0],
@@ -62,6 +65,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "wedding",
         camera_type: "Blackmagic URSA Mini Pro 4.6K",
+        variant: 1,
         manufacturer: "Blackmagic Design",
         crop_origin: [16.0, 16.0],
         crop_size: [4608.0, 2592.0],
@@ -75,6 +79,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "pocket4k",
         camera_type: "Blackmagic Pocket Cinema Camera 4K",
+        variant: 1,
         manufacturer: "Blackmagic Design",
         crop_origin: [16.0, 8.0],
         crop_size: [3840.0, 2160.0],
@@ -88,6 +93,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "pocket6k",
         camera_type: "Blackmagic Pocket Cinema Camera 4K",
+        variant: 1,
         manufacturer: "Blackmagic Design",
         crop_origin: [16.0, 8.0],
         crop_size: [4096.0, 2160.0],
@@ -101,6 +107,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "hadefilms",
         camera_type: "Blackmagic Pocket Cinema Camera 4K",
+        variant: 1,
         manufacturer: "Blackmagic Design",
         crop_origin: [16.0, 8.0],
         crop_size: [4096.0, 2160.0],
@@ -114,6 +121,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "eva1_3to1",
         camera_type: "EVA1",
+        variant: 1,
         manufacturer: "Panasonic",
         crop_origin: [8.0, 8.0],
         crop_size: [5760.0, 3072.0],
@@ -127,6 +135,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "eva1_12to1",
         camera_type: "EVA1",
+        variant: 1,
         manufacturer: "Panasonic",
         crop_origin: [8.0, 8.0],
         crop_size: [5760.0, 3072.0],
@@ -140,6 +149,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "pyxis6k",
         camera_type: "Blackmagic PYXIS 6K",
+        variant: 1,
         manufacturer: "Blackmagic Design",
         crop_origin: [8.0, 8.0],
         crop_size: [6048.0, 4032.0],
@@ -153,6 +163,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "pyxis6k_f1234",
         camera_type: "Blackmagic PYXIS 6K",
+        variant: 1,
         manufacturer: "Blackmagic Design",
         crop_origin: [8.0, 8.0],
         crop_size: [6048.0, 4032.0],
@@ -166,6 +177,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "cc6k_c116",
         camera_type: "Blackmagic Cinema Camera 6K",
+        variant: 1,
         manufacturer: "Blackmagic Design",
         crop_origin: [8.0, 8.0],
         crop_size: [4832.0, 4032.0],
@@ -179,6 +191,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "cc6k_c013",
         camera_type: "Blackmagic Cinema Camera 6K",
+        variant: 1,
         manufacturer: "Blackmagic Design",
         crop_origin: [8.0, 8.0],
         crop_size: [6048.0, 4032.0],
@@ -192,6 +205,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "cc6k_c019",
         camera_type: "Blackmagic Cinema Camera 6K",
+        variant: 1,
         manufacturer: "Blackmagic Design",
         crop_origin: [8.0, 8.0],
         crop_size: [6048.0, 4032.0],
@@ -205,6 +219,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "pyxis12k",
         camera_type: "Blackmagic PYXIS 12K",
+        variant: 2,
         manufacturer: "Blackmagic Design",
         crop_origin: [16.0, 8.0],
         crop_size: [8192.0, 3408.0],
@@ -218,6 +233,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "ump_a001",
         camera_type: "Blackmagic URSA Mini Pro 12K",
+        variant: 1,
         manufacturer: "Blackmagic Design",
         crop_origin: [16.0, 8.0],
         crop_size: [7680.0, 4320.0],
@@ -231,6 +247,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "ump12k_headlight",
         camera_type: "Blackmagic URSA Mini Pro 12K",
+        variant: 1,
         manufacturer: "Blackmagic Design",
         crop_origin: [16.0, 8.0],
         crop_size: [7680.0, 4320.0],
@@ -244,6 +261,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "ump12k_lenkrad",
         camera_type: "Blackmagic URSA Mini Pro 12K",
+        variant: 1,
         manufacturer: "Blackmagic Design",
         crop_origin: [16.0, 8.0],
         crop_size: [7680.0, 4320.0],
@@ -257,6 +275,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "ump12k_beach",
         camera_type: "Blackmagic URSA Mini Pro 12K",
+        variant: 1,
         manufacturer: "Blackmagic Design",
         crop_origin: [24.0, 12.0],
         crop_size: [7680.0, 6408.0],
@@ -270,6 +289,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "ursacine12k_c031",
         camera_type: "Blackmagic URSA Cine 12K LF",
+        variant: 1,
         manufacturer: "Blackmagic Design",
         crop_origin: [24.0, 12.0],
         crop_size: [12288.0, 8040.0],
@@ -283,6 +303,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "ursacine12k_c032",
         camera_type: "Blackmagic URSA Cine 12K LF",
+        variant: 1,
         manufacturer: "Blackmagic Design",
         crop_origin: [24.0, 12.0],
         crop_size: [12288.0, 8040.0],
@@ -296,6 +317,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "ursacine12k_c066",
         camera_type: "Blackmagic URSA Cine 12K LF",
+        variant: 1,
         manufacturer: "Blackmagic Design",
         crop_origin: [24.0, 12.0],
         crop_size: [7680.0, 6408.0],
@@ -309,6 +331,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "ursacine17k_c077",
         camera_type: "Blackmagic URSA Cine 17K 65",
+        variant: 1,
         manufacturer: "Blackmagic Design",
         crop_origin: [16.0, 8.0],
         crop_size: [11680.0, 5360.0],
@@ -322,6 +345,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "ursacine17k_c078",
         camera_type: "Blackmagic URSA Cine 17K 65",
+        variant: 1,
         manufacturer: "Blackmagic Design",
         crop_origin: [24.0, 12.0],
         crop_size: [15360.0, 8040.0],
@@ -335,6 +359,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "pocket6k_c049",
         camera_type: "Blackmagic Pocket Cinema Camera 6K",
+        variant: 1,
         manufacturer: "Blackmagic Design",
         crop_origin: [16.0, 8.0],
         crop_size: [6144.0, 2560.0],
@@ -348,6 +373,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "pocket6kpro",
         camera_type: "Blackmagic Pocket Cinema Camera 6K Pro",
+        variant: 1,
         manufacturer: "Blackmagic Design",
         crop_origin: [16.0, 8.0],
         crop_size: [6144.0, 3456.0],
@@ -361,6 +387,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "ump46kg2",
         camera_type: "Blackmagic URSA Mini Pro 4.6K G2",
+        variant: 1,
         manufacturer: "Blackmagic Design",
         crop_origin: [16.0, 16.0],
         crop_size: [4096.0, 2304.0],
@@ -374,6 +401,7 @@ pub const FIXTURES: [Fixture; 26] = [
     Fixture {
         name: "ump12kolpf",
         camera_type: "Blackmagic URSA Mini Pro 12K OLPF",
+        variant: 1,
         manufacturer: "Blackmagic Design",
         crop_origin: [16.0, 8.0],
         crop_size: [8192.0, 4320.0],
@@ -410,7 +438,7 @@ impl Fixture {
 
     /// The camera of the source clip.
     pub fn camera(&self) -> Camera {
-        Camera::new(self.camera_type)
+        Camera::with_variant(self.camera_type, self.variant)
     }
 }
 

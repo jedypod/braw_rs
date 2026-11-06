@@ -630,6 +630,20 @@ sensor's black level; the picture is the `crop_size` rectangle at
 `crop_origin` of the coded plane. Known sensors are tabulated in
 `src/camera.rs`.
 
+A sensor is identified by the 32-bit FNV-1a hash of the clip's
+`camera_type` (offset basis `0x811c9dc5`, prime `0x01000193`, over the
+bytes of the string), which may also match one of a sensor's aliases, and
+by the clip's calibration variant: a big-endian `u32` in a `ctrn` atom
+among the extensions of the video sample description (after the 78-byte
+visual sample entry), 1 when absent. A sensor lists, for each analog gain
+it records at, a companding curve `(k1, k0, q2, q1, q0, threshold, clamp)`
+and a chroma floor; a frame uses the entry of its analog gain (the `agpf`
+frame metadata, else the clip's `analog_gain`, else 1). The threshold is
+96 for every sensor. The linear value of a zero colour difference is the
+curve at its threshold, `q2*(t*t) + (q0 + q1*t)` in single precision, and
+the black level is that value rounded to an integer. Four-colour sensors
+are those of phase 3; their curves are used without the clamp.
+
 ### 10.5 Reduced scales
 
 A frame decoded at a reduced scale (§8.4) is reconstructed from its

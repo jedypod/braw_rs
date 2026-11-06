@@ -117,7 +117,7 @@ fn main() {
         eprintln!("wrote luma plane to {path}");
         return;
     }
-    let camera = braw_rs::Camera::from_metadata(&meta);
+    let camera = braw_rs::Camera::from_clip(&clip);
     let mode = frame.header.mode;
     let settings = braw_rs::PipelineSettings {
         generation: meta.viewing_bmdgen().unwrap_or(5) as u8,
@@ -134,13 +134,17 @@ fn main() {
             camera.camera_type()
         )
     });
-    // the shadow stage of four-colour sensors follows the white balance
-    let params = camera.params(mode, pipeline.gains).unwrap_or_else(|| {
-        panic!(
-            "no reconstruction parameters known for camera {:?}",
-            camera.camera_type()
-        )
-    });
+    // the shadow stage of four-colour sensors follows the white balance,
+    // the companding curve the frame's analog gain
+    let gain = camera.analog_gain(frame_meta.as_ref(), &meta);
+    let params = camera
+        .params(mode, pipeline.gains, gain)
+        .unwrap_or_else(|| {
+            panic!(
+                "no reconstruction parameters known for camera {:?}",
+                camera.camera_type()
+            )
+        });
     let rect = meta.crop_rect(mode, frame.scale).unwrap_or(frame.rect());
     if stage.as_deref() == Some("planes") {
         let t = std::time::Instant::now();
