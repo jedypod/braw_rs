@@ -217,9 +217,10 @@ decoded planes; a sparse upload would shrink it.
   P3-D65 and XYZ gamuts, generation-5 saturation soft clip, and the Blackmagic Film (generation 5), linear,
   Rec.709 and BT.1886 transfer functions.
 
-Cameras with built-in sensor parameters: URSA Mini Pro 4.6K, Pocket Cinema
-Camera 4K (and clips written by firmware that reports that name), PYXIS 6K,
-Cinema Camera 6K, PYXIS 12K, URSA Mini Pro 12K, URSA Cine 12K LF, URSA Cine
+Cameras with built-in sensor parameters: URSA Mini Pro 4.6K and 4.6K G2,
+Pocket Cinema Camera 4K (and clips written by firmware that reports that
+name), Pocket Cinema Camera 6K and 6K Pro, PYXIS 6K, Cinema Camera 6K,
+PYXIS 12K, URSA Mini Pro 12K and 12K OLPF, URSA Cine 12K LF, URSA Cine
 17K 65, and Panasonic EVA1 clips recorded by an external recorder. Other
 cameras decode to coded planes; reconstruction needs a
 `CameraParams` from the caller.

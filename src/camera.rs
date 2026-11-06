@@ -35,7 +35,7 @@ pub struct SensorParams {
 }
 
 /// Known sensors.
-pub const SENSORS: [SensorParams; 9] = [
+pub const SENSORS: [SensorParams; 13] = [
     SensorParams {
         camera_type: "Blackmagic Cinema Camera 6K",
         phase: 2,
@@ -113,6 +113,44 @@ pub const SENSORS: [SensorParams; 9] = [
         four_color: false,
     },
     SensorParams {
+        camera_type: "Blackmagic Pocket Cinema Camera 6K",
+        phase: 2,
+        decompand: [
+            1.0006479,
+            415.937805,
+            0.00381383812,
+            0.268391073,
+            451.086121,
+            96.0,
+            65535.0,
+        ],
+        chroma_zero: 512.0,
+        chroma_floor: 25.0,
+        black: 512.0,
+        shadow_four_color: None,
+        shadow_large: None,
+        four_color: false,
+    },
+    SensorParams {
+        camera_type: "Blackmagic Pocket Cinema Camera 6K Pro",
+        phase: 2,
+        decompand: [
+            1.0006479,
+            415.937805,
+            0.00381383812,
+            0.268391073,
+            451.086121,
+            96.0,
+            65535.0,
+        ],
+        chroma_zero: 512.0,
+        chroma_floor: 25.0,
+        black: 512.0,
+        shadow_four_color: None,
+        shadow_large: None,
+        four_color: false,
+    },
+    SensorParams {
         camera_type: "Blackmagic URSA Cine 12K LF",
         phase: 3,
         decompand: [
@@ -170,6 +208,25 @@ pub const SENSORS: [SensorParams; 9] = [
         four_color: true,
     },
     SensorParams {
+        camera_type: "Blackmagic URSA Mini Pro 12K OLPF",
+        phase: 3,
+        decompand: [
+            0.949712634,
+            420.827576,
+            0.00382657186,
+            0.215010837,
+            456.093262,
+            96.0,
+            0.0,
+        ],
+        chroma_zero: 512.0,
+        chroma_floor: 48.0,
+        black: 512.0,
+        shadow_four_color: Some([0.0, 0.0199999996, 0.5, -0.5, -0.0535874665, -0.382248133]),
+        shadow_large: None,
+        four_color: true,
+    },
+    SensorParams {
         camera_type: "Blackmagic URSA Mini Pro 4.6K",
         phase: 1,
         decompand: [
@@ -180,6 +237,25 @@ pub const SENSORS: [SensorParams; 9] = [
             151.382645,
             96.0,
             51186.0,
+        ],
+        chroma_zero: 160.0,
+        chroma_floor: 28.0,
+        black: 160.0,
+        shadow_four_color: None,
+        shadow_large: None,
+        four_color: false,
+    },
+    SensorParams {
+        camera_type: "Blackmagic URSA Mini Pro 4.6K G2",
+        phase: 1,
+        decompand: [
+            0.495375395,
+            112.443962,
+            0.00396215636,
+            -0.265358597,
+            148.959198,
+            96.0,
+            65535.0,
         ],
         chroma_zero: 160.0,
         chroma_floor: 28.0,
