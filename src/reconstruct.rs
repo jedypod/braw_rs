@@ -1211,6 +1211,14 @@ fn ratio_linear_desqueeze(frame: &Frame, p: &CameraParams) -> (PlaneF, PlaneF, P
 /// Defined for the colour-ratio cameras, in code values and in linear light,
 /// at every scale; the luma-guided and four-colour methods return
 /// [`Error::InvalidArgument`].
+///
+/// The desqueeze is part of the reconstruction rather than a separate
+/// step on the RGB: the vertical filter runs on the interpolated luma and
+/// colour-difference planes, rounded to 16-bit values, before the
+/// conversion to RGB, and the colour-ratio planes it filters are
+/// interpolated with their own summation order. Filtering the output of
+/// [`reconstruct`] would not give the same result, so there is no
+/// RGB-to-RGB desqueeze.
 pub fn reconstruct_desqueezed(
     frame: &Frame,
     p: &CameraParams,
