@@ -882,66 +882,69 @@ fn lattice_codes(
     };
     let yp = |r: usize, x: usize| (yv(r, x) - p.chroma_offset).max(p.chroma_floor);
     let mut ys = vec![0f32; hw * hh];
-    for i in 0..hh {
-        for j in 0..hw {
-            ys[i * hw + j] = ((yp(2 * i + 1, 2 * j) * s[0] + s[1] * yp(2 * i + 1, 2 * j + 1))
+    for_rows(&mut ys, hw, |i, row| {
+        for (j, v) in row.iter_mut().enumerate() {
+            *v = ((yp(2 * i + 1, 2 * j) * s[0] + s[1] * yp(2 * i + 1, 2 * j + 1))
                 + yp(2 * i, 2 * j + 1) * s[2])
                 + yp(2 * i, 2 * j) * s[3];
         }
-    }
+    });
     let cs = &frame.chroma[plane];
     let mut out = vec![0i16; w * h];
     let clampi = |k: isize, n: usize| k.clamp(0, n as isize - 1) as usize;
-    for (k, (pr, pc)) in [(1usize, 1usize), (1, 0), (0, 1), (0, 0)]
-        .into_iter()
-        .enumerate()
-    {
-        // the linear-light variant adds bottom-left, bottom-right, top-right,
-        // top-left for every parity and plane
-        let (dord, nord) = if linear {
-            (
-                [Nb::Bl, Nb::Br, Nb::Tr, Nb::Tl],
-                [Nb::Bl, Nb::Br, Nb::Tr, Nb::Tl],
-            )
+    let cv = |idx: usize| {
+        let c = cs[idx] as f32;
+        if linear {
+            linearise_chroma_desqueeze(p, c)
         } else {
-            LATTICE_ORDER[plane][k]
-        };
-        let wv = g[k];
-        for i in 0..hh {
-            let top = clampi(i as isize - 1 + pr as isize, hh);
-            let bot = clampi(i as isize + pr as isize, hh);
-            for j in 0..hw {
-                let left = clampi(j as isize - 1 + pc as isize, hw);
-                let right = clampi(j as isize + pc as isize, hw);
-                let site = |nb: Nb| match nb {
-                    Nb::Bl => (0, bot * hw + left),
-                    Nb::Br => (1, bot * hw + right),
-                    Nb::Tr => (2, top * hw + right),
-                    Nb::Tl => (3, top * hw + left),
-                };
-                let sum = |order: [Nb; 4], val: &dyn Fn(usize) -> f32| {
-                    let (wi, idx) = site(order[0]);
-                    let mut acc = wv[wi] * val(idx);
-                    for &nb in &order[1..] {
-                        let (wi, idx) = site(nb);
-                        acc += wv[wi] * val(idx);
-                    }
-                    acc
-                };
-                let cv = |idx: usize| {
-                    let c = cs[idx] as f32;
-                    if linear {
-                        linearise_chroma_desqueeze(p, c)
-                    } else {
-                        c
-                    }
-                };
-                let q = sum(nord, &cv) / sum(dord, &|idx| ys[idx]);
-                let (r, x) = (2 * i + pr, 2 * j + pc);
-                out[r * w + x] = (yp(r, x) * q).round_ties_even().clamp(-32768.0, 32767.0) as i16;
-            }
+            c
         }
-    }
+    };
+    // Output row `r = 2i + pr`, column `x = 2j + pc`; the parity `(pr, pc)`
+    // selects the weights `g[k]` for `k` in the order (1,1), (1,0), (0,1),
+    // (0,0). Rows and columns past twice the half size stay zero.
+    for_rows(&mut out, w, |r, row| {
+        if r >= 2 * hh {
+            return;
+        }
+        let (i, pr) = (r / 2, r % 2);
+        let top = clampi(i as isize - 1 + pr as isize, hh);
+        let bot = clampi(i as isize + pr as isize, hh);
+        for (x, o) in row.iter_mut().enumerate().take(2 * hw) {
+            let (j, pc) = (x / 2, x % 2);
+            let k = 2 * (1 - pr) + (1 - pc);
+            // the linear-light variant adds bottom-left, bottom-right,
+            // top-right, top-left for every parity and plane
+            let (dord, nord) = if linear {
+                (
+                    [Nb::Bl, Nb::Br, Nb::Tr, Nb::Tl],
+                    [Nb::Bl, Nb::Br, Nb::Tr, Nb::Tl],
+                )
+            } else {
+                LATTICE_ORDER[plane][k]
+            };
+            let wv = g[k];
+            let left = clampi(j as isize - 1 + pc as isize, hw);
+            let right = clampi(j as isize + pc as isize, hw);
+            let site = |nb: Nb| match nb {
+                Nb::Bl => (0, bot * hw + left),
+                Nb::Br => (1, bot * hw + right),
+                Nb::Tr => (2, top * hw + right),
+                Nb::Tl => (3, top * hw + left),
+            };
+            let sum = |order: [Nb; 4], val: &dyn Fn(usize) -> f32| {
+                let (wi, idx) = site(order[0]);
+                let mut acc = wv[wi] * val(idx);
+                for &nb in &order[1..] {
+                    let (wi, idx) = site(nb);
+                    acc += wv[wi] * val(idx);
+                }
+                acc
+            };
+            let q = sum(nord, &cv) / sum(dord, &|idx| ys[idx]);
+            *o = (yp(r, x) * q).round_ties_even().clamp(-32768.0, 32767.0) as i16;
+        }
+    });
     out
 }
 
@@ -964,14 +967,12 @@ fn ratio_linear_desqueeze(frame: &Frame, p: &CameraParams) -> (PlaneF, PlaneF, P
     let (w, h) = (frame.width(), frame.height());
     let (yk, yw) = linear_luma(frame, p);
     let (s0, s1) = phase_sites(p.phase);
-    let cs0: Vec<f32> = frame.chroma[0]
-        .iter()
-        .map(|&v| linearise_chroma_desqueeze(p, v as f32))
-        .collect();
-    let cs1: Vec<f32> = frame.chroma[1]
-        .iter()
-        .map(|&v| linearise_chroma_desqueeze(p, v as f32))
-        .collect();
+    let cs0 = map(&frame.chroma[0], |&v| {
+        linearise_chroma_desqueeze(p, v as f32)
+    });
+    let cs1 = map(&frame.chroma[1], |&v| {
+        linearise_chroma_desqueeze(p, v as f32)
+    });
     let mut c0 = PlaneF::new(w, h);
     let mut c1 = PlaneF::new(w, h);
     ratio_planes(
@@ -1013,10 +1014,7 @@ pub fn reconstruct_desqueezed(
     // Full-size planes as 16-bit integers: luma codes (or linear luma),
     // colour differences rounded half to even.
     let q16 = |pf: &PlaneF, lo: f32, hi: f32| -> Vec<f32> {
-        pf.data
-            .iter()
-            .map(|&v| v.round_ties_even().clamp(lo, hi))
-            .collect()
+        map(&pf.data, |&v| v.round_ties_even().clamp(lo, hi))
     };
     let (ly, c0, c1): (Vec<f32>, Vec<f32>, Vec<f32>) =
         if frame.scale == crate::scale::Scale::Full && linear {
@@ -1038,20 +1036,16 @@ pub fn reconstruct_desqueezed(
                 return Err(Error::InvalidArgument("unexpected chroma plane size"));
             }
             let [k0, k1] = lattice_centres(frame, p);
-            let f = |v: Vec<i16>| v.into_iter().map(f32::from).collect::<Vec<f32>>();
+            let f = |v: Vec<i16>| map(&v, |&v| f32::from(v));
             let ly: Vec<f32> = if linear {
-                frame
-                    .luma
-                    .iter()
-                    .map(|&v| {
-                        p.decompand
-                            .eval(v as f32)
-                            .round_ties_even()
-                            .clamp(0.0, 65535.0)
-                    })
-                    .collect()
+                map(&frame.luma, |&v| {
+                    p.decompand
+                        .eval(v as f32)
+                        .round_ties_even()
+                        .clamp(0.0, 65535.0)
+                })
             } else {
-                frame.luma.iter().map(|&v| v as f32).collect()
+                map(&frame.luma, |&v| v as f32)
             };
             (
                 ly,
@@ -1061,18 +1055,18 @@ pub fn reconstruct_desqueezed(
         };
     let (y0, y1) = (crop.y, crop.y + crop.height - 1);
     let rows = crop.height / 2;
-    let filt = |plane: &dyn Fn(usize, usize) -> f32, lo: f32, hi: f32| -> PlaneF {
+    let filt = |src: &[f32], lo: f32, hi: f32| -> PlaneF {
         let mut out = PlaneF::new(crop.width, rows);
-        for r in 0..rows {
-            for x in 0..crop.width {
-                out.data[r * crop.width + x] = desqueeze_row(plane, crop.x + x, r, y0, y1, lo, hi);
+        for_rows(&mut out.data, crop.width, |r, row| {
+            for (x, o) in row.iter_mut().enumerate() {
+                *o = desqueeze_row(|r, x| src[r * w + x], crop.x + x, r, y0, y1, lo, hi);
             }
-        }
+        });
         out
     };
-    let fy = filt(&|r, x| ly[r * w + x], 0.0, 65535.0);
-    let l0 = filt(&|r, x| c0[r * w + x], -32768.0, 32767.0);
-    let l1 = filt(&|r, x| c1[r * w + x], -32768.0, 32767.0);
+    let fy = filt(&ly, 0.0, 65535.0);
+    let l0 = filt(&c0, -32768.0, 32767.0);
+    let l1 = filt(&c1, -32768.0, 32767.0);
     Ok(convert_with(
         p,
         linear,
