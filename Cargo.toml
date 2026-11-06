@@ -20,6 +20,10 @@ bench = []
 [dependencies]
 rayon = { version = "1.10", optional = true }
 
+[[example]]
+name = "bench"
+required-features = ["bench"]
+
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
