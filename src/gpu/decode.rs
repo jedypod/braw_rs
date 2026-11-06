@@ -2,14 +2,19 @@
 //! operation for operation, from a host [`Coefficients`] stage.
 
 use super::{
-    BufferRequest, FrameShape, GpuError, GpuPipelines, Part, Slot, Upload, bind, binding_entry,
-    check_limits, chroma_bytes, f32_constant, luma_bytes, read_buffers_with, record_uploads,
+    BufferRequest, FrameShape, GpuError, GpuPipelines, Part, Slot, Staging, Upload, bind,
+    binding_entry, check_limits, chroma_bytes, f32_constant, luma_bytes, read_buffers_with,
+    record_uploads,
 };
 use crate::decoder::{Coefficients, DecodeOptions, Frame};
 use crate::error::Error;
 use crate::header::{FrameHeader, Mode};
 use crate::scale::Scale;
 use crate::tile::Scales;
+
+/// Records uploads into an encoder.
+type Uploader<'a> =
+    dyn FnMut(&wgpu::Device, &mut wgpu::CommandEncoder, &[Upload<'_>]) -> Result<(), GpuError> + 'a;
 
 /// Invocations per workgroup of both passes.
 const GROUP: u32 = 64;
@@ -361,6 +366,30 @@ impl GpuPipelines {
         options: &DecodeOptions,
         buffers: &DecodeBuffers<'_>,
     ) -> Result<(), GpuError> {
+        self.record_decode_with(
+            device,
+            encoder,
+            c,
+            options,
+            buffers,
+            &mut |device, encoder, uploads| {
+                record_uploads(device, encoder, uploads);
+                Ok(())
+            },
+        )
+    }
+
+    /// [`GpuPipelines::record_decode`] with the uploads recorded by
+    /// `upload`.
+    fn record_decode_with(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        c: &Coefficients,
+        options: &DecodeOptions,
+        buffers: &DecodeBuffers<'_>,
+        upload: &mut Uploader<'_>,
+    ) -> Result<(), GpuError> {
         let h = &c.header;
         let limits = device.limits();
         let footprint = decode_footprint(h, &limits);
@@ -393,7 +422,7 @@ impl GpuPipelines {
             flags[i / 32] |= 1 << (i % 32);
         }
         let flags: Vec<u8> = flags.iter().flat_map(|w| w.to_le_bytes()).collect();
-        record_uploads(
+        upload(
             device,
             encoder,
             &[
@@ -402,7 +431,7 @@ impl GpuPipelines {
                 Upload::new(&decoded_b, &[Part::Bytes(&flags)]),
                 Upload::new(&side_b, &[Part::Bytes(&c.side)]),
             ],
-        );
+        )?;
         for out in [&luma_b, &chroma0_b, &chroma1_b] {
             encoder.clear_buffer(out.buffer, out.offset, out.size.map(|s| s.get()));
         }
@@ -460,6 +489,7 @@ pub struct GpuDecoder {
     coefs: Slot,
     decoded: Slot,
     side: Slot,
+    staging: Staging,
 }
 
 impl GpuDecoder {
@@ -482,6 +512,7 @@ impl GpuDecoder {
             coefs: Slot::new("braw coefficients", upload),
             decoded: Slot::new("braw decoded macroblocks", upload),
             side: Slot::new("braw side codes", upload),
+            staging: Staging::new(),
         }
     }
 
@@ -501,6 +532,7 @@ impl GpuDecoder {
         ] {
             slot.buffer = None;
         }
+        self.staging.buffer = None;
     }
 
     /// Decode a frame sample at the full scale: entropy decoding on the
@@ -574,8 +606,15 @@ impl GpuDecoder {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("braw transform"),
         });
-        self.pipelines
-            .record_decode(device, &mut encoder, c, options, &buffers)?;
+        let staging = &mut self.staging;
+        self.pipelines.record_decode_with(
+            device,
+            &mut encoder,
+            c,
+            options,
+            &buffers,
+            &mut |device, encoder, uploads| staging.record(device, encoder, uploads),
+        )?;
         queue.submit([encoder.finish()]);
         Ok(GpuFrame {
             header: h.clone(),

@@ -18,12 +18,15 @@ parallel = ["dep:rayon"]
 bench = []
 # Reconstruct and colour-process frames on a GPU through wgpu, with a
 # device the caller provides.
-gpu = ["dep:wgpu"]
+gpu = ["dep:wgpu", "dep:bytemuck"]
 
 [dependencies]
 rayon = { version = "1.10", optional = true }
 # Backend-agnostic: the application enables the wgpu backends it wants.
 wgpu = { version = "27", default-features = false, features = ["std", "wgsl"], optional = true }
+# Safe views of sample planes as bytes for GPU uploads (already a wgpu
+# dependency).
+bytemuck = { version = "1", optional = true }
 
 [dev-dependencies]
 pollster = "0.4"

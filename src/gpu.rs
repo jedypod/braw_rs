@@ -299,12 +299,22 @@ impl Part<'_> {
 }
 
 /// 16-bit values into `dst` as little-endian bytes, in parallel with the
-/// `parallel` feature: a 12K luma plane is 200 MB.
-fn write_halves<T: Copy + Sync>(dst: &mut [u8], v: &[T], le: impl Fn(T) -> [u8; 2] + Sync) {
+/// `parallel` feature: a 12K luma plane is 200 MB. On little-endian
+/// machines each chunk is one block copy, which matters when `dst` is
+/// write-combined staging memory.
+fn write_halves<T: Copy + Sync + bytemuck::Pod>(
+    dst: &mut [u8],
+    v: &[T],
+    le: impl Fn(T) -> [u8; 2] + Sync,
+) {
     const CHUNK: usize = 1 << 16;
     let copy = |(d, s): (&mut [u8], &[T])| {
-        for (d, &s) in d.chunks_exact_mut(2).zip(s) {
-            d.copy_from_slice(&le(s));
+        if cfg!(target_endian = "little") {
+            d.copy_from_slice(bytemuck::cast_slice(s));
+        } else {
+            for (d, &s) in d.chunks_exact_mut(2).zip(s) {
+                d.copy_from_slice(&le(s));
+            }
         }
     };
     let dst = &mut dst[..2 * v.len()];
@@ -384,6 +394,88 @@ fn record_uploads(
             encoder.copy_buffer_to_buffer(&staging, at, upload.buffer, upload.offset, upload.size);
         }
         at += upload.size;
+    }
+}
+
+/// A staging buffer reused from frame to frame by the convenience types,
+/// which would otherwise allocate a new mapped buffer, hundreds of
+/// megabytes for a 12K frame, for every upload.
+struct Staging {
+    buffer: Option<wgpu::Buffer>,
+}
+
+impl Staging {
+    fn new() -> Self {
+        Staging { buffer: None }
+    }
+
+    /// Write `uploads` into the staging buffer and record their copies
+    /// into `encoder`, like [`record_uploads`]. Waits until the GPU has
+    /// finished the copies of the previous use of the buffer.
+    fn record(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        uploads: &[Upload<'_>],
+    ) -> Result<(), GpuError> {
+        let total: u64 = uploads.iter().map(|u| u.size).sum();
+        if total == 0 {
+            return Ok(());
+        }
+        let reuse = self.buffer.as_ref().is_some_and(|b| b.size() >= total);
+        if reuse {
+            let buffer = self.buffer.as_ref().expect("checked above");
+            let (tx, rx) = std::sync::mpsc::channel();
+            buffer
+                .slice(..)
+                .map_async(wgpu::MapMode::Write, move |r| drop(tx.send(r)));
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(GpuError::Poll)?;
+            rx.recv()
+                .map_err(|_| GpuError::Map(wgpu::BufferAsyncError))?
+                .map_err(GpuError::Map)?;
+        } else {
+            let size = (total + total / 4)
+                .min(device.limits().max_buffer_size)
+                .max(total)
+                .next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+            self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("braw staging"),
+                size,
+                usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: true,
+            }));
+        }
+        let buffer = self.buffer.as_ref().expect("allocated above");
+        {
+            let mut view = buffer.slice(..total).get_mapped_range_mut();
+            let mut at = 0usize;
+            for upload in uploads {
+                let mut pos = at;
+                for part in upload.parts {
+                    part.write(&mut view[pos..]);
+                    pos += part.len();
+                }
+                view[pos..at + upload.size as usize].fill(0);
+                at += upload.size as usize;
+            }
+        }
+        buffer.unmap();
+        let mut at = 0;
+        for upload in uploads {
+            if upload.size > 0 {
+                encoder.copy_buffer_to_buffer(
+                    buffer,
+                    at,
+                    upload.buffer,
+                    upload.offset,
+                    upload.size,
+                );
+            }
+            at += upload.size;
+        }
+        Ok(())
     }
 }
 

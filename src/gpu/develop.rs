@@ -2,8 +2,8 @@
 //! and [`crate::color::Pipeline`], operation for operation.
 
 use super::{
-    BufferRequest, GpuError, GpuPipelines, Part, Slot, Upload, bind, binding_entry, check_limits,
-    f32_constant, read_buffers_with, record_uploads,
+    BufferRequest, GpuError, GpuPipelines, Part, Slot, Staging, Upload, bind, binding_entry,
+    check_limits, f32_constant, read_buffers_with, record_uploads,
 };
 use crate::color::{self, Pipeline};
 use crate::decoder::{Frame, PlaneSizes};
@@ -335,6 +335,7 @@ pub struct GpuDeveloper {
     chroma0: Slot,
     chroma1: Slot,
     ys: Slot,
+    staging: Staging,
 }
 
 impl GpuDeveloper {
@@ -360,6 +361,7 @@ impl GpuDeveloper {
             chroma0: Slot::new("braw chroma 0", upload),
             chroma1: Slot::new("braw chroma 1", upload),
             ys: Slot::new("braw lattice weights", wgpu::BufferUsages::STORAGE),
+            staging: Staging::new(),
         }
     }
 
@@ -382,6 +384,7 @@ impl GpuDeveloper {
         ] {
             slot.buffer = None;
         }
+        self.staging.buffer = None;
     }
 
     /// Process in bands of `rows` rows of the crop, or with `None` (the
@@ -524,7 +527,7 @@ impl GpuDeveloper {
             chroma0.as_entire_buffer_binding(),
             chroma1.as_entire_buffer_binding(),
         );
-        record_uploads(
+        self.staging.record(
             device,
             &mut encoder,
             &[
@@ -532,7 +535,7 @@ impl GpuDeveloper {
                 Upload::new(&c0b, &[Part::I16(&frame.chroma[0])]),
                 Upload::new(&c1b, &[Part::I16(&frame.chroma[1])]),
             ],
-        );
+        )?;
         let buffers = DevelopBuffers {
             params: self
                 .params
