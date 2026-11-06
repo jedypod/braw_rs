@@ -216,22 +216,56 @@ fn guided_part(cf: i32, cs: i32, yf: i32, y: i32, ys: i32, thr: i32) -> i32 {
     (t + s).clamp(-32768, 32767)
 }
 
-/// Run `f(row, out_row)` over the rows of a plane, in parallel when enabled.
-fn rows<F: Fn(usize, &mut [f32]) + Sync>(out: &mut PlaneF, f: F) {
-    let w = out.width;
+/// Run `f(row, out_row)` over the rows of width `w` of `data`, in parallel
+/// when enabled. Each output row is written by one call, so kernels that
+/// read neighbouring rows read their inputs immutably and the result does
+/// not depend on the scheduling.
+fn for_rows<T: Send, F: Fn(usize, &mut [T]) + Sync>(data: &mut [T], w: usize, f: F) {
+    if w == 0 {
+        return;
+    }
     #[cfg(feature = "parallel")]
     {
         use rayon::prelude::*;
-        out.data
-            .par_chunks_mut(w)
+        data.par_chunks_mut(w)
             .enumerate()
             .for_each(|(r, row)| f(r, row));
     }
     #[cfg(not(feature = "parallel"))]
-    out.data
-        .chunks_mut(w)
+    data.chunks_mut(w)
         .enumerate()
         .for_each(|(r, row)| f(r, row));
+}
+
+/// Run `f(row, out_row)` over the rows of a plane, in parallel when enabled.
+fn rows<F: Fn(usize, &mut [f32]) + Sync>(out: &mut PlaneF, f: F) {
+    let w = out.width;
+    for_rows(&mut out.data, w, f);
+}
+
+/// `f` of every element of `src`, in order, in parallel when enabled.
+fn map<S: Sync, T: Send, F: Fn(&S) -> T + Sync + Send>(src: &[S], f: F) -> Vec<T> {
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        src.par_iter().with_min_len(4096).map(f).collect()
+    }
+    #[cfg(not(feature = "parallel"))]
+    src.iter().map(f).collect()
+}
+
+/// A plane of `width` x `height` holding `f` of every element of `src`.
+fn map_plane<S: Sync, F: Fn(&S) -> f32 + Sync + Send>(
+    src: &[S],
+    width: usize,
+    height: usize,
+    f: F,
+) -> PlaneF {
+    PlaneF {
+        width,
+        height,
+        data: map(src, f),
+    }
 }
 
 fn upsample_guided(
@@ -401,15 +435,15 @@ fn upsample_lattice(yw: &PlaneF, c: &[f32], centre: (f64, f64), out: &mut PlaneF
     let (cy, cx) = centre;
     // luma weight at the chroma sample centres
     let mut ys = vec![0f64; hw * hh];
-    for i in 0..hh {
-        for j in 0..hw {
-            ys[i * hw + j] = (1.0 - cy) * (1.0 - cx) * yw.at(2 * j, 2 * i) as f64
+    for_rows(&mut ys, hw, |i, row| {
+        for (j, v) in row.iter_mut().enumerate() {
+            *v = (1.0 - cy) * (1.0 - cx) * yw.at(2 * j, 2 * i) as f64
                 + (1.0 - cy) * cx * yw.at(2 * j + 1, 2 * i) as f64
                 + cy * (1.0 - cx) * yw.at(2 * j, 2 * i + 1) as f64
                 + cy * cx * yw.at(2 * j + 1, 2 * i + 1) as f64;
         }
-    }
-    let cs: Vec<f64> = c.iter().map(|&v| v as f64).collect();
+    });
+    let cs: Vec<f64> = map(c, |&v| v as f64);
     let ay = axis(h, cy);
     let ax = axis(w, cx);
     let clampi = |k: isize, n: usize| k.clamp(0, n as isize - 1) as usize;
@@ -506,13 +540,10 @@ impl Planes {
 /// Linear luma and its weight `max(Y - offset, floor)` for the linear methods.
 fn linear_luma(frame: &Frame, p: &CameraParams) -> (PlaneF, PlaneF) {
     let (w, h) = (frame.width(), frame.height());
-    let mut yk = PlaneF::new(w, h);
-    let mut yw = PlaneF::new(w, h);
-    for (i, &y) in frame.luma.iter().enumerate() {
-        let yl = p.decompand.eval(y as f32);
-        yk.data[i] = yl;
-        yw.data[i] = (yl - p.chroma_offset).max(p.chroma_floor);
-    }
+    let yk = map_plane(&frame.luma, w, h, |&y| p.decompand.eval(y as f32));
+    let yw = map_plane(&yk.data, w, h, |&yl| {
+        (yl - p.chroma_offset).max(p.chroma_floor)
+    });
     (yk, yw)
 }
 
@@ -532,10 +563,9 @@ fn reduced_size_chroma(frame: &Frame) -> bool {
 pub fn interpolate(frame: &Frame, p: &CameraParams) -> Result<Planes> {
     let (w, h) = (frame.width(), frame.height());
     let (hw, hh) = (w / 2, h / 2);
-    let mut yk = PlaneF::new(w, h);
-    let mut c0 = PlaneF::new(w, h);
-    let mut c1 = PlaneF::new(w, h);
     let linear = p.linear_input();
+    let codes = |v: &[i16]| map(v, |&v| v as f32);
+    let luma_codes = || map_plane(&frame.luma, w, h, |&y| y as f32);
     // Classic layout at a reduced scale: the colour differences already have
     // the luma size and are used as they are.
     if reduced_size_chroma(frame) {
@@ -544,19 +574,10 @@ pub fn interpolate(frame: &Frame, p: &CameraParams) -> Result<Planes> {
                 "full-size chroma planes with a linear-light method",
             ));
         }
-        for (d, &y) in yk.data.iter_mut().zip(&frame.luma) {
-            *d = y as f32;
-        }
-        for (d, &v) in c0.data.iter_mut().zip(&frame.chroma[0]) {
-            *d = v as f32;
-        }
-        for (d, &v) in c1.data.iter_mut().zip(&frame.chroma[1]) {
-            *d = v as f32;
-        }
         return Ok(Planes {
-            luma: yk,
-            c0,
-            c1,
+            luma: luma_codes(),
+            c0: map_plane(&frame.chroma[0], w, h, |&v| v as f32),
+            c1: map_plane(&frame.chroma[1], w, h, |&v| v as f32),
             linear,
         });
     }
@@ -565,31 +586,17 @@ pub fn interpolate(frame: &Frame, p: &CameraParams) -> Result<Planes> {
             "chroma planes are neither half nor full luma size",
         ));
     }
+    let mut c0 = PlaneF::new(w, h);
+    let mut c1 = PlaneF::new(w, h);
     let reduced = frame.scale != crate::scale::Scale::Full;
     let (s0, s1) = phase_sites(p.phase);
-    match (p.method, reduced) {
+    let linearised = |v: &[i16]| map(v, |&v| linearise_chroma(p, v as f32));
+    let yk = match (p.method, reduced) {
         (ChromaMethod::LumaGuided, false) => {
-            for (d, &y) in yk.data.iter_mut().zip(&frame.luma) {
-                *d = y as f32;
-            }
-            upsample_guided(
-                &frame.luma,
-                w,
-                h,
-                &frame.chroma[0],
-                s0,
-                p.chroma_floor as i32,
-                &mut c0,
-            );
-            upsample_guided(
-                &frame.luma,
-                w,
-                h,
-                &frame.chroma[1],
-                s1,
-                p.chroma_floor as i32,
-                &mut c1,
-            );
+            let thr = p.chroma_floor as i32;
+            upsample_guided(&frame.luma, w, h, &frame.chroma[0], s0, thr, &mut c0);
+            upsample_guided(&frame.luma, w, h, &frame.chroma[1], s1, thr, &mut c1);
+            luma_codes()
         }
         (ChromaMethod::LumaGuided, true) => {
             return Err(Error::InvalidArgument(
@@ -597,68 +604,43 @@ pub fn interpolate(frame: &Frame, p: &CameraParams) -> Result<Planes> {
             ));
         }
         (ChromaMethod::Ratio, false) => {
-            let mut yw = PlaneF::new(w, h);
             let (off, flo) = (p.chroma_offset as i32, p.chroma_floor as i32);
-            for (i, &y) in frame.luma.iter().enumerate() {
-                yk.data[i] = y as f32;
-                yw.data[i] = (y as i32 - off).max(flo) as f32;
-            }
-            let cs0: Vec<f32> = frame.chroma[0].iter().map(|&v| v as f32).collect();
-            let cs1: Vec<f32> = frame.chroma[1].iter().map(|&v| v as f32).collect();
+            let yw = map_plane(&frame.luma, w, h, |&y| (y as i32 - off).max(flo) as f32);
+            let (cs0, cs1) = (codes(&frame.chroma[0]), codes(&frame.chroma[1]));
             ratio_planes(
                 &yw, &cs0, &cs1, hw, hh, s0, s1, &mut c0, &mut c1, [false; 2],
             );
+            luma_codes()
         }
         (ChromaMethod::RatioLinear, false) => {
-            let (l, yw) = linear_luma(frame, p);
-            yk = l;
-            let cs0: Vec<f32> = frame.chroma[0]
-                .iter()
-                .map(|&v| linearise_chroma(p, v as f32))
-                .collect();
-            let cs1: Vec<f32> = frame.chroma[1]
-                .iter()
-                .map(|&v| linearise_chroma(p, v as f32))
-                .collect();
+            let (yk, yw) = linear_luma(frame, p);
+            let (cs0, cs1) = (linearised(&frame.chroma[0]), linearised(&frame.chroma[1]));
             ratio_planes(
                 &yw, &cs0, &cs1, hw, hh, s0, s1, &mut c0, &mut c1, [false; 2],
             );
+            yk
         }
         // Colour-ratio cameras at a reduced scale, and four-colour cameras at
         // any scale: lattice interpolation, in code values for the ratio
         // method and in linear light otherwise.
         (method, _) => {
             let [k0, k1] = lattice_centres(frame, p);
-            let (yw, cs0, cs1): (PlaneF, Vec<f32>, Vec<f32>) = if method == ChromaMethod::Ratio {
-                let mut yw = PlaneF::new(w, h);
-                for (i, &y) in frame.luma.iter().enumerate() {
-                    yk.data[i] = y as f32;
-                    yw.data[i] = (y as f32 - p.chroma_offset).max(p.chroma_floor);
-                }
-                (
-                    yw,
-                    frame.chroma[0].iter().map(|&v| v as f32).collect(),
-                    frame.chroma[1].iter().map(|&v| v as f32).collect(),
-                )
+            let (yk, yw, cs0, cs1) = if method == ChromaMethod::Ratio {
+                let yw = map_plane(&frame.luma, w, h, |&y| {
+                    (y as f32 - p.chroma_offset).max(p.chroma_floor)
+                });
+                let (cs0, cs1) = (codes(&frame.chroma[0]), codes(&frame.chroma[1]));
+                (luma_codes(), yw, cs0, cs1)
             } else {
-                let (l, yw) = linear_luma(frame, p);
-                yk = l;
-                (
-                    yw,
-                    frame.chroma[0]
-                        .iter()
-                        .map(|&v| linearise_chroma(p, v as f32))
-                        .collect(),
-                    frame.chroma[1]
-                        .iter()
-                        .map(|&v| linearise_chroma(p, v as f32))
-                        .collect(),
-                )
+                let (yk, yw) = linear_luma(frame, p);
+                let (cs0, cs1) = (linearised(&frame.chroma[0]), linearised(&frame.chroma[1]));
+                (yk, yw, cs0, cs1)
             };
             upsample_lattice(&yw, &cs0, k0, &mut c0);
             upsample_lattice(&yw, &cs1, k1, &mut c1);
+            yk
         }
-    }
+    };
     Ok(Planes {
         luma: yk,
         c0,
