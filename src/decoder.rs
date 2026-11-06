@@ -349,7 +349,6 @@ pub fn decode_picture_coefficients(picture: &[u8]) -> Result<Coefficients> {
         for my in 0..t.mbh {
             let d = (mby0 + my) * mbs_x + mbx0;
             let s = my * t.mbw;
-            blocks[d * n..(d + t.mbw) * n].copy_from_slice(&t.blocks[s * n..(s + t.mbw) * n]);
             side[d * sb..(d + t.mbw) * sb].copy_from_slice(&t.side[s * sb..(s + t.mbw) * sb]);
             for (k, flag) in decoded[d..d + t.mbw].iter_mut().enumerate() {
                 *flag = s + k < t.decoded;
@@ -360,6 +359,26 @@ pub fn decode_picture_coefficients(picture: &[u8]) -> Result<Coefficients> {
         }
     }
     incomplete.sort_unstable();
+    // The blocks, the bulk of the data, a macroblock row per task.
+    let tile_rows = h.tile_rows as usize;
+    let fill = |(y, row): (usize, &mut [i16])| {
+        let r = (y / mb_rows).min(tile_rows - 1);
+        let my = y - r * mb_rows;
+        for (c, &d) in col_mb.iter().enumerate() {
+            let t = &tcs[c * tile_rows + r];
+            let s = my * t.mbw;
+            row[d * n..(d + t.mbw) * n].copy_from_slice(&t.blocks[s * n..(s + t.mbw) * n]);
+        }
+    };
+    if n * mbs_x > 0 {
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            blocks.par_chunks_mut(mbs_x * n).enumerate().for_each(fill);
+        }
+        #[cfg(not(feature = "parallel"))]
+        blocks.chunks_mut(mbs_x * n).enumerate().for_each(fill);
+    }
     Ok(Coefficients {
         header: h,
         blocks,
