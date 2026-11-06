@@ -46,7 +46,50 @@ pub struct Frame {
     pub deblocked: bool,
 }
 
+/// Sizes of the coded planes of a picture at a decode scale, known from
+/// the header alone ([`Frame::plane_sizes`]), for allocating buffers
+/// before decoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaneSizes {
+    /// Luma plane `(width, height)`.
+    pub luma: (usize, usize),
+    /// Size of each of the two chroma planes, `(width, height)`.
+    pub chroma: (usize, usize),
+}
+
+impl PlaneSizes {
+    /// Samples in the luma plane.
+    pub fn luma_len(&self) -> usize {
+        self.luma.0 * self.luma.1
+    }
+
+    /// Samples in each chroma plane.
+    pub fn chroma_len(&self) -> usize {
+        self.chroma.0 * self.chroma.1
+    }
+}
+
 impl Frame {
+    /// The plane sizes a picture with header `header` decodes to at
+    /// `scale` (after [`Scale::effective`]); equal to the sizes of the
+    /// [`Frame`] the decode returns.
+    pub fn plane_sizes(header: &FrameHeader, scale: Scale) -> PlaneSizes {
+        let g = mb_geometry(header.mode, scale.effective(header.mode));
+        let (mbs_x, mbs_y) = (header.mbs_x() as usize, header.mbs_y() as usize);
+        PlaneSizes {
+            luma: (mbs_x * g.luma.0, mbs_y * g.luma.1),
+            chroma: (mbs_x * g.chroma.0, mbs_y * g.chroma.1),
+        }
+    }
+
+    /// The sizes of this frame's planes.
+    pub fn sizes(&self) -> PlaneSizes {
+        PlaneSizes {
+            luma: (self.luma_width, self.luma_height),
+            chroma: (self.chroma_width, self.chroma_height),
+        }
+    }
+
     /// Width of the luma plane.
     pub fn width(&self) -> usize {
         self.luma_width
@@ -130,8 +173,8 @@ pub fn decode_picture_with(picture: &[u8], scale: Scale, options: &DecodeOptions
     let g = mb_geometry(h.mode, scale);
     let mbs_x = h.mbs_x() as usize;
     let mbs_y = h.mbs_y() as usize;
-    let (lw, lh) = (mbs_x * g.luma.0, mbs_y * g.luma.1);
-    let (cw, ch) = (mbs_x * g.chroma.0, mbs_y * g.chroma.1);
+    let sizes = Frame::plane_sizes(&h, scale);
+    let ((lw, lh), (cw, ch)) = (sizes.luma, sizes.chroma);
     let mut luma = vec![0u16; lw * lh];
     let mut chroma = [vec![0i16; cw * ch], vec![0i16; cw * ch]];
     let sb = h.side_bytes();

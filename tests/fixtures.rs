@@ -124,3 +124,32 @@ fn deferred_deblocking_equals_one_shot() {
     let q = decode_frame_with(&sample, Scale::Quarter, &off).unwrap();
     assert!(q.deblocked);
 }
+
+/// The plane sizes planned from the header equal the sizes of the decoded
+/// planes, at every scale, once per codec mode.
+#[test]
+fn planned_plane_sizes_match_the_decode() {
+    use braw_rs::{Frame, Mode, Scale};
+    let Some(dir) = fixtures() else {
+        eprintln!("BRAW_FIXTURES not set; skipping");
+        return;
+    };
+    let mut seen: Vec<Mode> = Vec::new();
+    for name in names(&dir) {
+        let sample = std::fs::read(dir.join(format!("{name}.frame"))).unwrap();
+        let header = braw_rs::decode_frame_scaled(&sample, Scale::Eighth)
+            .unwrap()
+            .header;
+        if seen.contains(&header.mode) {
+            continue;
+        }
+        seen.push(header.mode);
+        for scale in [Scale::Full, Scale::Half, Scale::Quarter, Scale::Eighth] {
+            let frame = braw_rs::decode_frame_scaled(&sample, scale).unwrap();
+            let planned = Frame::plane_sizes(&header, scale);
+            assert_eq!(planned, frame.sizes(), "{name} {scale:?}");
+            assert_eq!(planned.luma_len(), frame.luma.len());
+            assert_eq!(planned.chroma_len(), frame.chroma[0].len());
+        }
+    }
+}
