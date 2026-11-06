@@ -1,15 +1,19 @@
 //! Decode one frame of a clip to a 16-bit PPM.
 //!
 //! `decode <clip.braw> [frame] [out.ppm] [--linear|--film|--709] [--planes out.pgm]
-//!  [--stage camera|wb|xyz|gamut|clipped] [--scale full|half|quarter|eighth]`
+//!  [--stage planes|camera|wb|xyz|gamut|clipped] [--scale full|half|quarter|eighth]
+//!  [--no-deblock] [--no-desqueeze]`
 //!
 //! The default output is Blackmagic Film (generation 5) in the Blackmagic
 //! Wide Gamut; `--linear` writes scene-linear values scaled so that 1.0 maps
 //! to 65535, `--709` writes Rec.709 primaries with the BT.1886 inverse EOTF.
 //! `--planes` writes the coded luma plane instead (no colour processing).
-//! `--stage` stops the colour pipeline early and writes that stage
-//! scene-linear: camera RGB, white-balanced camera RGB, CIE XYZ (D65), the
-//! output gamut before or after the saturation soft clip.
+//! `--stage` stops early: `planes` writes the luma of the interpolated
+//! stage (16-bit PGM of the crop; code values shifted to 16 bits, or linear
+//! values as they are, see `braw_rs::Planes`); the others write that stage
+//! of the colour pipeline scene-linear: camera RGB, white-balanced camera
+//! RGB, CIE XYZ (D65), the output gamut before or after the saturation soft
+//! clip. `--no-deblock` skips the in-loop deblocking filter.
 //! `--scale` decodes a reduced picture. Clips recorded through a 2x
 //! anamorphic lens are desqueezed vertically (`--no-desqueeze` keeps the
 //! coded aspect).
@@ -20,7 +24,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "usage: decode <clip.braw> [frame] [out.ppm] [--linear|--film|--709] [--planes out.pgm] [--stage camera|wb|xyz|gamut|clipped] [--scale full|half|quarter|eighth]"
+            "usage: decode <clip.braw> [frame] [out.ppm] [--linear|--film|--709] [--planes out.pgm] [--stage planes|camera|wb|xyz|gamut|clipped] [--scale full|half|quarter|eighth] [--no-deblock] [--no-desqueeze]"
         );
         std::process::exit(2);
     }
@@ -36,6 +40,7 @@ fn main() {
     let mut stage: Option<String> = None;
     let mut scale = braw_rs::Scale::Full;
     let mut desqueeze = true;
+    let mut deblock = true;
     let mut i = 4;
     while i < args.len() {
         match args[i].as_str() {
@@ -54,6 +59,7 @@ fn main() {
                 i += 1;
             }
             "--no-desqueeze" => desqueeze = false,
+            "--no-deblock" => deblock = false,
             "--scale" => {
                 scale = match args.get(i + 1).map(String::as_str) {
                     Some("full") => braw_rs::Scale::Full,
@@ -86,7 +92,8 @@ fn main() {
     let sample = clip.read_frame(frame_index).expect("read frame");
     let frame_meta = braw_rs::FrameMetadata::parse(&sample).expect("frame metadata");
     let t = std::time::Instant::now();
-    let frame = braw_rs::decode_frame_scaled(&sample, scale).expect("decode");
+    let options = braw_rs::DecodeOptions { deblock };
+    let frame = braw_rs::decode_frame_with(&sample, scale, &options).expect("decode");
     eprintln!(
         "decoded {}x{} ({:?}, {:?} scale) in {:?}",
         frame.width(),
@@ -106,26 +113,47 @@ fn main() {
         eprintln!("wrote luma plane to {path}");
         return;
     }
-    let camera = meta.camera_type().unwrap_or_default().to_string();
-    let params = braw_rs::camera::params(&camera, frame.header.mode)
-        .unwrap_or_else(|| panic!("no reconstruction parameters known for camera {camera:?}"));
+    let camera = braw_rs::Camera::from_metadata(&meta);
     let mode = frame.header.mode;
-    let at = |v: f32| frame.scale.apply(mode, v as u32) as usize;
-    let (ox, oy) = meta
-        .crop_origin()
-        .map(|p| (at(p[0]), at(p[1])))
-        .unwrap_or((0, 0));
-    let (ow, oh) = meta
-        .crop_size()
-        .map(|p| (at(p[0]), at(p[1])))
-        .unwrap_or((frame.width() - 2 * ox, frame.height() - 2 * oy));
+    let params = camera.params(mode).unwrap_or_else(|| {
+        panic!(
+            "no reconstruction parameters known for camera {:?}",
+            camera.camera_type()
+        )
+    });
+    let rect = meta.crop_rect(mode, frame.scale).unwrap_or(frame.rect());
+    if stage.as_deref() == Some("planes") {
+        let t = std::time::Instant::now();
+        let planes = braw_rs::reconstruct::interpolate(&frame, &params).unwrap_or_else(|e| {
+            eprintln!("cannot interpolate this frame: {e}");
+            std::process::exit(1);
+        });
+        eprintln!(
+            "interpolated {}x{} ({}) in {:?}",
+            planes.width(),
+            planes.height(),
+            if planes.linear {
+                "linear"
+            } else {
+                "code values"
+            },
+            t.elapsed()
+        );
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&out).expect("create"));
+        write!(f, "P5\n{} {}\n65535\n", rect.width, rect.height).unwrap();
+        let mut buf = Vec::with_capacity(rect.width * rect.height * 2);
+        let gain = if planes.linear { 1.0 } else { 16.0 };
+        for y in rect.y..rect.y + rect.height {
+            for x in rect.x..rect.x + rect.width {
+                let v = (planes.luma.at(x, y) * gain).round().clamp(0.0, 65535.0) as u16;
+                buf.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        f.write_all(&buf).unwrap();
+        eprintln!("wrote interpolated luma to {out}");
+        return;
+    }
     let t = std::time::Instant::now();
-    let rect = braw_rs::reconstruct::Rect {
-        x: ox,
-        y: oy,
-        width: ow,
-        height: oh,
-    };
     let squeeze = meta
         .anamorphic()
         .and_then(braw_rs::Desqueeze::from_metadata);
@@ -146,30 +174,21 @@ fn main() {
         rgb.height,
         t.elapsed()
     );
-    let kelvin = frame_meta
-        .as_ref()
-        .and_then(|m| m.white_balance_kelvin())
-        .unwrap_or(5600);
-    let tint = frame_meta
-        .as_ref()
-        .and_then(|m| m.white_balance_tint())
-        .unwrap_or(0);
-    let iso = frame_meta.as_ref().and_then(|m| m.iso()).unwrap_or(800);
-    let generation = meta.viewing_bmdgen().unwrap_or(5) as u8;
-    let mut pipeline = braw_rs::color::Pipeline::for_camera(
-        &camera,
-        generation,
-        kelvin,
-        tint as f32,
-        iso,
-        0.0,
+    let settings = braw_rs::PipelineSettings {
+        generation: meta.viewing_bmdgen().unwrap_or(5) as u8,
         gamut,
         transfer,
-    )
-    .unwrap_or_else(|| panic!("no colour calibration known for camera {camera:?}"));
-    if !braw_rs::color::soft_clip_enabled(&camera, params.method) {
-        pipeline = pipeline.without_soft_clip();
-    }
+        ..frame_meta
+            .as_ref()
+            .map(braw_rs::PipelineSettings::from_frame_metadata)
+            .unwrap_or_default()
+    };
+    let mut pipeline = camera.pipeline(mode, &settings).unwrap_or_else(|| {
+        panic!(
+            "no colour calibration known for camera {:?}",
+            camera.camera_type()
+        )
+    });
     let t = std::time::Instant::now();
     let image = match stage.as_deref() {
         None => pipeline.apply(&rgb),
