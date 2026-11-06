@@ -153,3 +153,35 @@ fn planned_plane_sizes_match_the_decode() {
         }
     }
 }
+
+/// The coefficient stage, transformed on the host, equals the one-shot
+/// decode on every frame, with and without deblocking.
+#[test]
+fn coefficients_transform_to_the_decoded_frame() {
+    use braw_rs::decoder::{DecodeOptions, decode_coefficients, transform, transform_with};
+    use braw_rs::{Coefficients, Scale};
+    let Some(dir) = fixtures() else {
+        eprintln!("BRAW_FIXTURES not set; skipping");
+        return;
+    };
+    let off = DecodeOptions { deblock: false };
+    for name in names(&dir) {
+        let sample = std::fs::read(dir.join(format!("{name}.frame"))).unwrap();
+        let c = decode_coefficients(&sample).unwrap();
+        let (mbs_x, mbs_y) = (c.header.mbs_x() as usize, c.header.mbs_y() as usize);
+        assert_eq!(
+            c.blocks.len(),
+            mbs_x * mbs_y * Coefficients::per_macroblock(c.header.mode)
+        );
+        assert_eq!(c.decoded.len(), mbs_x * mbs_y);
+        let once = braw_rs::decode_frame(&sample).unwrap();
+        let frame = transform(&c);
+        assert!(frame.luma == once.luma, "{name}: luma differs");
+        assert!(frame.chroma == once.chroma, "{name}: chroma differs");
+        assert_eq!(frame.side, once.side, "{name}");
+        assert_eq!(frame.incomplete_tiles, once.incomplete_tiles, "{name}");
+        assert_eq!(c.incomplete_tiles, once.incomplete_tiles, "{name}");
+        let raw = braw_rs::decode_frame_with(&sample, Scale::Full, &off).unwrap();
+        assert!(transform_with(&c, &off).luma == raw.luma, "{name}: undeblocked luma");
+    }
+}

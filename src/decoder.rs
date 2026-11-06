@@ -161,26 +161,64 @@ pub fn decode_picture_with(picture: &[u8], scale: Scale, options: &DecodeOptions
     let scale = scale.effective(h.mode);
     let picture = &picture[..h.atom_len.min(picture.len())];
     let quant = Quant::new(&h);
-    let amps = Amplitudes::new(
+    let amps = amplitudes(&h);
+    let ctx = context(&h, &quant, &amps, picture, scale);
+    let outputs: Vec<TileOutput> = run_tiles(&tiles(&h), |c, r| decode_tile(&ctx, c, r));
+    Ok(assemble(h, scale, &outputs, options))
+}
+
+fn amplitudes(h: &FrameHeader) -> Amplitudes {
+    Amplitudes::new(
         h.noise_luma,
         h.noise_chroma,
         h.mode == header::Mode::Classic,
-    );
-    let weights = deblock_weights(&h);
-    let ctx = FrameContext {
-        header: &h,
-        quant: &quant,
-        amps: &amps,
+    )
+}
+
+fn context<'a>(
+    h: &'a FrameHeader,
+    quant: &'a Quant,
+    amps: &'a Amplitudes,
+    picture: &'a [u8],
+    scale: Scale,
+) -> FrameContext<'a> {
+    FrameContext {
+        header: h,
+        quant,
+        amps,
         scales: Scales::for_mode(h.mode),
-        weights,
+        weights: deblock_weights(h),
         picture,
         scale,
-    };
-    let tiles: Vec<(u32, u32)> = (0..h.tile_cols as u32)
-        .flat_map(|c| (0..h.tile_rows as u32).map(move |r| (c, r)))
-        .collect();
-    let outputs: Vec<TileOutput> = run_tiles(&ctx, &tiles);
+    }
+}
 
+/// Every tile `(col, row)` of a picture.
+fn tiles(h: &FrameHeader) -> Vec<(u32, u32)> {
+    (0..h.tile_cols as u32)
+        .flat_map(|c| (0..h.tile_rows as u32).map(move |r| (c, r)))
+        .collect()
+}
+
+/// First macroblock column of each tile column.
+fn tile_col_mbs(h: &FrameHeader) -> Vec<usize> {
+    h.tile_widths
+        .iter()
+        .scan(0usize, |acc, &w| {
+            let x = *acc;
+            *acc += (w / h.mb_width()) as usize;
+            Some(x)
+        })
+        .collect()
+}
+
+/// The frame made of decoded tiles, deblocked as `options` say.
+fn assemble(
+    h: FrameHeader,
+    scale: Scale,
+    outputs: &[TileOutput],
+    options: &DecodeOptions,
+) -> Frame {
     let g = mb_geometry(h.mode, scale);
     let mbs_x = h.mbs_x() as usize;
     let mbs_y = h.mbs_y() as usize;
@@ -192,18 +230,9 @@ pub fn decode_picture_with(picture: &[u8], scale: Scale, options: &DecodeOptions
     let deblocked = has_deblocking(&h, scale);
     let mut side = vec![0xffu8; if deblocked { mbs_x * mbs_y * sb } else { 0 }];
     let mut incomplete = Vec::new();
-    // first macroblock column of each tile column
-    let col_mb: Vec<usize> = h
-        .tile_widths
-        .iter()
-        .scan(0usize, |acc, &w| {
-            let x = *acc;
-            *acc += (w / h.mb_width()) as usize;
-            Some(x)
-        })
-        .collect();
+    let col_mb = tile_col_mbs(&h);
     let mb_rows = (h.tile_height / h.mb_height()) as usize;
-    for t in &outputs {
+    for t in outputs {
         let mbx0 = col_mb[t.col as usize];
         let mby0 = t.row as usize * mb_rows;
         let x0 = mbx0 * g.luma.0;
@@ -250,7 +279,138 @@ pub fn decode_picture_with(picture: &[u8], scale: Scale, options: &DecodeOptions
     if options.deblock {
         deblock(&mut frame);
     }
-    Ok(frame)
+    frame
+}
+
+/// The coefficient stage of a full-scale decode: every macroblock's
+/// dequantised coefficients, with the coefficient noise in place, before
+/// the inverse transform (`docs/format.md` sections 5-7). Made by
+/// [`decode_coefficients`]; [`transform`] turns it into the [`Frame`] that
+/// [`decode_frame`] returns.
+#[derive(Clone, Debug)]
+pub struct Coefficients {
+    /// The parsed header.
+    pub header: FrameHeader,
+    /// [`Coefficients::per_macroblock`] values per macroblock, macroblocks
+    /// row-major over the picture. Within a macroblock: the two luma
+    /// blocks, then the chroma: for the classic layout one 64-value block
+    /// holding both 8x4 chroma planes, otherwise one block per plane.
+    /// Blocks store the vertical frequency fastest (see [`crate::idct`]).
+    pub blocks: Vec<i16>,
+    /// Per macroblock, row-major, whether it was decoded. A tile whose
+    /// streams end early stops after the macroblock that failed; the rest
+    /// of its macroblocks hold zero coefficients and decode to zero
+    /// samples rather than through the transform.
+    pub decoded: Vec<bool>,
+    /// Deblocking side codes, as in [`Frame::side`].
+    pub side: Vec<u8>,
+    /// Tiles whose streams ended early, as in [`Frame::incomplete_tiles`].
+    pub incomplete_tiles: Vec<(u32, u32)>,
+}
+
+impl Coefficients {
+    /// Coefficient values per macroblock in a picture of codec mode
+    /// `mode`: 192 (two 8x8 luma blocks and 64 chroma values), or 432 in
+    /// the large layout (two 12x12 luma blocks and two 12x6 chroma blocks).
+    pub fn per_macroblock(mode: header::Mode) -> usize {
+        crate::tile::mb_coefficients(mode)
+    }
+}
+
+/// Decode one frame sample to its coefficient stage (full scale).
+pub fn decode_coefficients(sample: &[u8]) -> Result<Coefficients> {
+    decode_picture_coefficients(header::split_sample(sample)?.picture)
+}
+
+/// Decode a coded picture to its coefficient stage (full scale): entropy
+/// decoding, dequantisation and the coefficient noise, without the
+/// inverse transform. The reduced scales transform straight from the
+/// coefficients and have no separate stage.
+pub fn decode_picture_coefficients(picture: &[u8]) -> Result<Coefficients> {
+    let h = header::parse_header(picture)?;
+    let picture = &picture[..h.atom_len.min(picture.len())];
+    let quant = Quant::new(&h);
+    let amps = amplitudes(&h);
+    let ctx = context(&h, &quant, &amps, picture, Scale::Full);
+    let tcs = run_tiles(&tiles(&h), |c, r| {
+        crate::tile::tile_coefficients(&ctx, c, r)
+    });
+    let n = Coefficients::per_macroblock(h.mode);
+    let (mbs_x, mbs_y) = (h.mbs_x() as usize, h.mbs_y() as usize);
+    let sb = h.side_bytes();
+    let mut blocks = vec![0i16; mbs_x * mbs_y * n];
+    let mut decoded = vec![false; mbs_x * mbs_y];
+    let mut side = vec![0xffu8; mbs_x * mbs_y * sb];
+    let mut incomplete = Vec::new();
+    let col_mb = tile_col_mbs(&h);
+    let mb_rows = (h.tile_height / h.mb_height()) as usize;
+    for t in &tcs {
+        let (mbx0, mby0) = (col_mb[t.col as usize], t.row as usize * mb_rows);
+        for my in 0..t.mbh {
+            let d = (mby0 + my) * mbs_x + mbx0;
+            let s = my * t.mbw;
+            blocks[d * n..(d + t.mbw) * n].copy_from_slice(&t.blocks[s * n..(s + t.mbw) * n]);
+            side[d * sb..(d + t.mbw) * sb].copy_from_slice(&t.side[s * sb..(s + t.mbw) * sb]);
+            for (k, flag) in decoded[d..d + t.mbw].iter_mut().enumerate() {
+                *flag = s + k < t.decoded;
+            }
+        }
+        if t.decoded < t.mbw * t.mbh {
+            incomplete.push((t.col, t.row));
+        }
+    }
+    incomplete.sort_unstable();
+    Ok(Coefficients {
+        header: h,
+        blocks,
+        decoded,
+        side,
+        incomplete_tiles: incomplete,
+    })
+}
+
+/// Inverse-transform and deblock a coefficient stage: the [`Frame`]
+/// [`decode_frame`] returns for the same sample.
+pub fn transform(c: &Coefficients) -> Frame {
+    transform_with(c, &DecodeOptions::default())
+}
+
+/// [`transform`] with explicit options; with [`DecodeOptions::deblock`]
+/// off it equals [`decode_frame_with`] with the same options.
+pub fn transform_with(c: &Coefficients, options: &DecodeOptions) -> Frame {
+    let h = &c.header;
+    let quant = Quant::new(h);
+    let amps = amplitudes(h);
+    let ctx = context(h, &quant, &amps, &[], Scale::Full);
+    let n = Coefficients::per_macroblock(h.mode);
+    let mbs_x = h.mbs_x() as usize;
+    let sb = h.side_bytes();
+    let col_mb = tile_col_mbs(h);
+    let mb_rows = (h.tile_height / h.mb_height()) as usize;
+    let outputs = run_tiles(&tiles(h), |col, row| {
+        let mbw = (h.tile_widths[col as usize] / h.mb_width()) as usize;
+        let mbh = (h.tile_row_height(row) / h.mb_height()) as usize;
+        let (mbx0, mby0) = (col_mb[col as usize], row as usize * mb_rows);
+        let mut tc = crate::tile::TileCoefficients {
+            col,
+            row,
+            mbw,
+            mbh,
+            blocks: Vec::with_capacity(mbw * mbh * n),
+            side: Vec::with_capacity(mbw * mbh * sb),
+            decoded: 0,
+        };
+        for my in 0..mbh {
+            let d = (mby0 + my) * mbs_x + mbx0;
+            tc.blocks.extend_from_slice(&c.blocks[d * n..(d + mbw) * n]);
+            tc.side.extend_from_slice(&c.side[d * sb..(d + mbw) * sb]);
+            tc.decoded += c.decoded[d..d + mbw].iter().filter(|&&f| f).count();
+        }
+        let mut out = crate::tile::TileOutput::new(&ctx, col, row);
+        crate::tile::transform_tile(&ctx, &tc, &mut out);
+        out
+    });
+    assemble(h.clone(), Scale::Full, &outputs, options)
 }
 
 /// The deblocking weights of a picture: from the header when it carries
@@ -312,16 +472,15 @@ pub fn deblock(frame: &mut Frame) {
     frame.deblocked = true;
 }
 
+/// `f(col, row)` of every tile, in parallel when enabled.
 #[cfg(feature = "parallel")]
-fn run_tiles(ctx: &FrameContext<'_>, tiles: &[(u32, u32)]) -> Vec<TileOutput> {
+fn run_tiles<T: Send>(tiles: &[(u32, u32)], f: impl Fn(u32, u32) -> T + Sync) -> Vec<T> {
     use rayon::prelude::*;
-    tiles
-        .par_iter()
-        .map(|&(c, r)| decode_tile(ctx, c, r))
-        .collect()
+    tiles.par_iter().map(|&(c, r)| f(c, r)).collect()
 }
 
+/// `f(col, row)` of every tile, in parallel when enabled.
 #[cfg(not(feature = "parallel"))]
-fn run_tiles(ctx: &FrameContext<'_>, tiles: &[(u32, u32)]) -> Vec<TileOutput> {
-    tiles.iter().map(|&(c, r)| decode_tile(ctx, c, r)).collect()
+fn run_tiles<T: Send>(tiles: &[(u32, u32)], f: impl Fn(u32, u32) -> T + Sync) -> Vec<T> {
+    tiles.iter().map(|&(c, r)| f(c, r)).collect()
 }
