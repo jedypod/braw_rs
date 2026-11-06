@@ -1001,6 +1001,64 @@ mod tests {
     }
 
     #[test]
+    fn staged_into_forms_match_the_allocating_forms() {
+        let pipe = Pipeline::for_camera(
+            "Blackmagic PYXIS 6K",
+            5,
+            4300,
+            7.0,
+            800,
+            0.5,
+            Gamut::Rec709,
+            Transfer::FilmGen5,
+        )
+        .expect("calibration");
+        let rgb = sweep(pipe.black as f32);
+        let n = Image::len_for(rgb.width, rgb.height);
+        assert_eq!(n, rgb.data.len());
+        // one buffer, larger than needed, reused by every stage
+        let mut out = vec![-1.0f32; n + 5];
+        let wb = pipe.white_balance(&rgb);
+        let gamut = pipe.to_gamut(&wb);
+        type Stage<'a> = Box<dyn Fn(&mut [f32]) -> Result<()> + 'a>;
+        let cases: [(Vec<f32>, Stage<'_>); 6] = [
+            (
+                pipe.apply(&rgb).data,
+                Box::new(|o| pipe.apply_into(&rgb, o)),
+            ),
+            (
+                wb.data.clone(),
+                Box::new(|o| pipe.white_balance_into(&rgb, o)),
+            ),
+            (gamut.data.clone(), Box::new(|o| pipe.to_gamut_into(&wb, o))),
+            (
+                pipe.to_xyz(&wb).data,
+                Box::new(|o| pipe.to_xyz_into(&wb, o)),
+            ),
+            (
+                pipe.soft_clip(&gamut).data,
+                Box::new(|o| pipe.soft_clip_into(&gamut, o)),
+            ),
+            (
+                pipe.encode(&gamut).data,
+                Box::new(|o| pipe.encode_into(&gamut, o)),
+            ),
+        ];
+        for (i, (expect, run)) in cases.iter().enumerate() {
+            run(&mut out).unwrap();
+            assert!(out[..n] == expect[..], "stage {i}");
+            assert!(
+                out[n..].iter().all(|&v| v == -1.0),
+                "stage {i} wrote past the image"
+            );
+            assert!(run(&mut vec![0.0; n - 1]).is_err(), "stage {i}");
+        }
+        let off = pipe.clone().without_soft_clip();
+        off.soft_clip_into(&gamut, &mut out).unwrap();
+        assert!(out[..n] == gamut.data[..]);
+    }
+
+    #[test]
     fn soft_clip_matrix_factors_through_the_gamut() {
         let pipe = Pipeline::for_camera(
             "Blackmagic URSA Mini Pro 4.6K",
