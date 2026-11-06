@@ -118,6 +118,33 @@ pub struct TileOutput {
     pub complete: bool,
 }
 
+impl TileOutput {
+    /// The zeroed output of the tile at `(col, row)` at the context's scale.
+    pub fn new(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileOutput {
+        let h = ctx.header;
+        let mbw = (h.tile_widths[col as usize] / h.mb_width()) as usize;
+        let mbh = (h.tile_row_height(row) / h.mb_height()) as usize;
+        let g = mb_geometry(h.mode, ctx.scale);
+        let (width, height) = (mbw * g.luma.0, mbh * g.luma.1);
+        let (chroma_width, chroma_height) = (mbw * g.chroma.0, mbh * g.chroma.1);
+        TileOutput {
+            col,
+            row,
+            luma: vec![0u16; width * height],
+            chroma: [
+                vec![0i16; chroma_width * chroma_height],
+                vec![0i16; chroma_width * chroma_height],
+            ],
+            chroma_width,
+            chroma_height,
+            side: vec![if h.side_codes { 0xff } else { 0 }; mbw * mbh * h.side_bytes()],
+            width,
+            height,
+            complete: true,
+        }
+    }
+}
+
 /// Decode a block of the classic mode (versions 1-2) from the single stream.
 /// Returns the DC value for prediction, or [`FAILED`].
 fn decode_block_v1(
@@ -250,92 +277,126 @@ fn noise_block<const N: usize>(
     b
 }
 
-/// Decode the tile at `(col, row)`.
-pub fn decode_tile(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileOutput {
+/// Readers of the streams of the tile at `(col, row)`.
+fn tile_streams<'a>(ctx: &FrameContext<'a>, col: u32, row: u32) -> Vec<BitReader<'a>> {
     let h = ctx.header;
-    let mbw = (h.tile_widths[col as usize] / h.mb_width()) as usize;
-    let mbh = (h.tile_row_height(row) / h.mb_height()) as usize;
-    let g = mb_geometry(h.mode, ctx.scale);
-    let width = mbw * g.luma.0;
-    let height = mbh * g.luma.1;
-    let chroma_width = mbw * g.chroma.0;
-    let chroma_height = mbh * g.chroma.1;
-    let side_bytes = h.side_bytes();
-    let mut out = TileOutput {
-        col,
-        row,
-        luma: vec![0u16; width * height],
-        chroma: [
-            vec![0i16; chroma_width * chroma_height],
-            vec![0i16; chroma_width * chroma_height],
-        ],
-        chroma_width,
-        chroma_height,
-        side: vec![if h.side_codes { 0xff } else { 0 }; mbw * mbh * side_bytes],
-        width,
-        height,
-        complete: true,
-    };
-    let mut streams: Vec<BitReader<'_>> = (0..h.streams as u32)
+    (0..h.streams as u32)
         .map(|s| {
             let (a, b) = h.stream_range(col, row, s);
             let a = a.min(ctx.picture.len());
             let b = b.clamp(a, ctx.picture.len());
             BitReader::new(&ctx.picture[a..b])
         })
-        .collect();
-    let mut rng = Rng::for_tile(h.seed[0], h.seed[1], col, row);
-    let amps = ctx.amps;
-    let q = ctx.quant;
-    let cs = chroma_width;
-    let (mut py, mut pc0, mut pc1) = (0i32, 0i32, 0i32);
-    let mut cur = 0usize;
-    let mut clock = Clock::start();
+        .collect()
+}
+
+/// Decode the tile at `(col, row)`.
+pub fn decode_tile(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileOutput {
+    let h = ctx.header;
+    let mut out = TileOutput::new(ctx, col, row);
+    let g = mb_geometry(h.mode, ctx.scale);
+    let (mbw, mbh) = (out.width / g.luma.0, out.height / g.luma.1);
     if ctx.scale != Scale::Full {
+        let mut streams = tile_streams(ctx, col, row);
+        let mut rng = Rng::for_tile(h.seed[0], h.seed[1], col, row);
         match h.mode {
             Mode::Classic => classic_scaled(ctx, &mut out, &mut streams[0], &mut rng, mbw, mbh),
             _ => banded_scaled(ctx, &mut out, &mut streams, &mut rng, mbw, mbh),
         }
         return out;
     }
+    let coefficients = tile_coefficients(ctx, col, row);
+    transform_tile(ctx, &coefficients, &mut out);
+    out
+}
+
+/// Coefficient values of one macroblock at the full scale: two luma blocks
+/// and the chroma, `docs/format.md` sections 6-7. Classic: two 8x8 luma
+/// blocks and one 64-value block holding both 8x4 chroma planes; banded and
+/// four-colour: two 8x8 luma blocks and two 8x4 chroma blocks; large: two
+/// 12x12 luma blocks and two 12x6 chroma blocks.
+pub fn mb_coefficients(mode: Mode) -> usize {
+    match mode {
+        Mode::Large => 2 * 144 + 2 * 72,
+        _ => 192,
+    }
+}
+
+/// The dequantised coefficients of one tile at the full scale, noise
+/// included, before the inverse transform.
+pub struct TileCoefficients {
+    /// Tile column.
+    pub col: u32,
+    /// Tile row.
+    pub row: u32,
+    /// Width in macroblocks.
+    pub mbw: usize,
+    /// Height in macroblocks.
+    pub mbh: usize,
+    /// [`mb_coefficients`] values per macroblock, macroblocks row-major.
+    pub blocks: Vec<i16>,
+    /// Side codes, row-major over the tile's macroblocks.
+    pub side: Vec<u8>,
+    /// Macroblocks decoded, in row-major order: all of them unless a
+    /// stream ended early, in which case the rest hold zeros after the
+    /// transform.
+    pub decoded: usize,
+}
+
+/// Entropy-decode and dequantise the tile at `(col, row)` of a full-scale
+/// decode, with its coefficient noise, without transforming it.
+pub fn tile_coefficients(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileCoefficients {
+    let h = ctx.header;
+    let mbw = (h.tile_widths[col as usize] / h.mb_width()) as usize;
+    let mbh = (h.tile_row_height(row) / h.mb_height()) as usize;
+    let n = mb_coefficients(h.mode);
+    let side_bytes = h.side_bytes();
+    let mut tc = TileCoefficients {
+        col,
+        row,
+        mbw,
+        mbh,
+        blocks: vec![0i16; mbw * mbh * n],
+        side: vec![if h.side_codes { 0xff } else { 0 }; mbw * mbh * side_bytes],
+        decoded: mbw * mbh,
+    };
+    let mut streams = tile_streams(ctx, col, row);
+    let mut rng = Rng::for_tile(h.seed[0], h.seed[1], col, row);
+    let amps = ctx.amps;
+    let q = ctx.quant;
+    let (mut py, mut pc0, mut pc1) = (0i32, 0i32, 0i32);
+    let mut cur = 0usize;
+    let mut clock = Clock::start();
+    let mut mbs = tc.blocks.chunks_exact_mut(n).enumerate();
     match h.mode {
         Mode::Classic => {
             let r = &mut streams[0];
             let ql: &[i32; 64] = q.luma.as_slice().try_into().unwrap();
             let qc = &q.chroma_paired;
-            'rows: for my in 0..mbh {
-                for mx in 0..mbw {
-                    let mut bytes = [0i8; 80];
-                    rng.shaped_bytes(&mut bytes);
-                    let mut ba =
-                        noise_block::<64>(&tables::NOISE_LUMA_V1, &bytes[0..32], amps, false, 5);
-                    let mut bb =
-                        noise_block::<64>(&tables::NOISE_LUMA_V1, &bytes[32..64], amps, false, 5);
-                    let mut bc =
-                        noise_block::<64>(&tables::NOISE_CHROMA_V1, &bytes[64..80], amps, true, 4);
-                    clock.lap(Stage::Noise);
-                    // Every block is decoded before any is transformed: the
-                    // transform reads nothing the decoding writes, and the
-                    // order lets the bench clock time the two apart.
-                    py = decode_block_v1(&mut ba, ql, r, &tables::SCAN_LUMA_V1, py, false);
-                    py = decode_block_v1(&mut bb, ql, r, &tables::SCAN_LUMA_V1, py, false);
-                    pc0 = decode_block_v1(&mut bc, qc, r, &tables::SCAN_CHROMA_V1, pc0, false);
-                    pc1 = decode_block_v1(&mut bc, qc, r, &tables::SCAN_CHROMA_V1, pc1, true);
-                    clock.lap(Stage::Entropy);
-                    let yo = (8 * my) * width + 16 * mx;
-                    idct::luma8x8_v1(&ba, &mut out.luma[yo..], width);
-                    idct::luma8x8_v1(&bb, &mut out.luma[yo + 8..], width);
-                    let co = (4 * my) * cs + 8 * mx;
-                    let (c0, c1) = out.chroma.split_at_mut(1);
-                    idct::chroma8x4x2_v1(&bc, &mut c0[0][co..], &mut c1[0][co..], cs);
-                    clock.lap(Stage::Transform);
-                    if pc1 == FAILED {
-                        out.complete = false;
-                        break 'rows;
-                    }
-                    out.side[my * mbw + mx] = r.read(8) as u8;
-                    clock.lap(Stage::Entropy);
+            for (i, mb) in &mut mbs {
+                let (ba, rest) = mb.split_at_mut(64);
+                let (bb, bc) = rest.split_at_mut(64);
+                let (ba, bb, bc): (&mut [i16; 64], &mut [i16; 64], &mut [i16; 64]) = (
+                    ba.try_into().unwrap(),
+                    bb.try_into().unwrap(),
+                    bc.try_into().unwrap(),
+                );
+                let mut bytes = [0i8; 80];
+                rng.shaped_bytes(&mut bytes);
+                noise::fill(ba, &tables::NOISE_LUMA_V1, &bytes[0..32], amps, false, 5);
+                noise::fill(bb, &tables::NOISE_LUMA_V1, &bytes[32..64], amps, false, 5);
+                noise::fill(bc, &tables::NOISE_CHROMA_V1, &bytes[64..80], amps, true, 4);
+                clock.lap(Stage::Noise);
+                py = decode_block_v1(ba, ql, r, &tables::SCAN_LUMA_V1, py, false);
+                py = decode_block_v1(bb, ql, r, &tables::SCAN_LUMA_V1, py, false);
+                pc0 = decode_block_v1(bc, qc, r, &tables::SCAN_CHROMA_V1, pc0, false);
+                pc1 = decode_block_v1(bc, qc, r, &tables::SCAN_CHROMA_V1, pc1, true);
+                if pc1 == FAILED {
+                    tc.decoded = i + 1;
+                    break;
                 }
+                tc.side[i] = r.read(8) as u8;
+                clock.lap(Stage::Entropy);
             }
         }
         Mode::Banded | Mode::FourColor => {
@@ -355,198 +416,231 @@ pub fn decode_tile(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileOutput {
                     &tables::PART_CHROMA_V3,
                 )
             };
-            let rs: [f32; 8] = ctx.scales.luma_h[..8].try_into().unwrap();
-            let cs8: [f32; 8] = ctx.scales.luma_v[..8].try_into().unwrap();
-            let s8: [f32; 8] = ctx.scales.chroma_h[..8].try_into().unwrap();
-            let t4: [f32; 4] = ctx.scales.chroma_v[..4].try_into().unwrap();
-            'rows: for my in 0..mbh {
-                for mx in 0..mbw {
-                    let mut bytes = [0i8; 160];
-                    rng.shaped_bytes(&mut bytes);
-                    let mut ba =
-                        noise_block::<64>(&tables::NOISE_LUMA_V3, &bytes[0..64], amps, false, 5);
-                    let mut bb =
-                        noise_block::<64>(&tables::NOISE_LUMA_V3, &bytes[64..128], amps, false, 5);
-                    let mut c0b = noise_block::<32>(
-                        &tables::NOISE_CHROMA0_V3,
-                        &bytes[128..160],
-                        amps,
-                        true,
-                        4,
-                    );
-                    let mut c1b = noise_block::<32>(
-                        &tables::NOISE_CHROMA1_V3,
-                        &bytes[128..160],
-                        amps,
-                        true,
-                        4,
-                    );
-                    clock.lap(Stage::Noise);
-                    py = decode_block_banded(
-                        &mut ba,
-                        &q.luma,
+            for (i, mb) in &mut mbs {
+                let (ba, rest) = mb.split_at_mut(64);
+                let (bb, rest) = rest.split_at_mut(64);
+                let (c0b, c1b) = rest.split_at_mut(32);
+                let mut bytes = [0i8; 160];
+                rng.shaped_bytes(&mut bytes);
+                noise::fill(ba, &tables::NOISE_LUMA_V3, &bytes[0..64], amps, false, 5);
+                noise::fill(bb, &tables::NOISE_LUMA_V3, &bytes[64..128], amps, false, 5);
+                noise::fill(
+                    c0b,
+                    &tables::NOISE_CHROMA0_V3,
+                    &bytes[128..160],
+                    amps,
+                    true,
+                    4,
+                );
+                noise::fill(
+                    c1b,
+                    &tables::NOISE_CHROMA1_V3,
+                    &bytes[128..160],
+                    amps,
+                    true,
+                    4,
+                );
+                clock.lap(Stage::Noise);
+                let mut block = |b: &mut [i16], luma: bool, pred: i32| {
+                    let (qv, scan, part, maxpos) = if luma {
+                        (&q.luma, scan_y, part_y, 63)
+                    } else {
+                        (&q.chroma, scan_c, part_c, 31)
+                    };
+                    decode_block_banded(
+                        b,
+                        qv,
                         &mut streams,
                         &mut cur,
-                        scan_y,
-                        part_y,
-                        63,
-                        py,
+                        scan,
+                        part,
+                        maxpos,
+                        pred,
                         four,
-                    );
-                    py = decode_block_banded(
-                        &mut bb,
-                        &q.luma,
-                        &mut streams,
-                        &mut cur,
-                        scan_y,
-                        part_y,
-                        63,
-                        py,
-                        four,
-                    );
-                    pc0 = decode_block_banded(
-                        &mut c0b,
-                        &q.chroma,
-                        &mut streams,
-                        &mut cur,
-                        scan_c,
-                        part_c,
-                        31,
-                        pc0,
-                        four,
-                    );
-                    pc1 = decode_block_banded(
-                        &mut c1b,
-                        &q.chroma,
-                        &mut streams,
-                        &mut cur,
-                        scan_c,
-                        part_c,
-                        31,
-                        pc1,
-                        four,
-                    );
-                    clock.lap(Stage::Entropy);
-                    let yo = (8 * my) * width + 16 * mx;
-                    idct::luma8x8_v5(&ba, &rs, &cs8, &mut out.luma[yo..], width);
-                    idct::luma8x8_v5(&bb, &rs, &cs8, &mut out.luma[yo + 8..], width);
-                    let co = (4 * my) * cs + 8 * mx;
-                    idct::chroma8x4_v5(&c0b, &s8, &t4, &mut out.chroma[0][co..], cs);
-                    idct::chroma8x4_v5(&c1b, &s8, &t4, &mut out.chroma[1][co..], cs);
-                    clock.lap(Stage::Transform);
-                    if py == FAILED || pc1 == FAILED {
-                        out.complete = false;
-                        break 'rows;
-                    }
-                    out.side[my * mbw + mx] = streams[cur].read(8) as u8;
-                    clock.lap(Stage::Entropy);
+                    )
+                };
+                py = block(ba, true, py);
+                py = block(bb, true, py);
+                pc0 = block(c0b, false, pc0);
+                pc1 = block(c1b, false, pc1);
+                if py == FAILED || pc1 == FAILED {
+                    tc.decoded = i + 1;
+                    break;
                 }
+                tc.side[i] = streams[cur].read(8) as u8;
+                clock.lap(Stage::Entropy);
             }
         }
         Mode::Large => {
-            let hs = &ctx.scales.luma_h;
-            let vs = &ctx.scales.luma_v;
-            let ch = &ctx.scales.chroma_h;
-            let cv = &ctx.scales.chroma_v;
-            'rows: for my in 0..mbh {
-                for mx in 0..mbw {
-                    let mut bytes = [0i8; 160];
-                    rng.shaped_bytes(&mut bytes);
-                    let mut ba =
-                        noise_block::<144>(&tables::NOISE_LUMA_M2, &bytes[0..64], amps, false, 5);
-                    let mut bb =
-                        noise_block::<144>(&tables::NOISE_LUMA_M2, &bytes[64..128], amps, false, 5);
-                    let mut c0b = noise_block::<72>(
-                        &tables::NOISE_CHROMA0_M2,
-                        &bytes[128..160],
-                        amps,
-                        true,
-                        4,
-                    );
-                    let mut c1b = noise_block::<72>(
-                        &tables::NOISE_CHROMA1_M2,
-                        &bytes[128..160],
-                        amps,
-                        true,
-                        4,
-                    );
-                    clock.lap(Stage::Noise);
-                    py = decode_block_banded(
-                        &mut ba,
-                        &q.luma,
+            for (i, mb) in &mut mbs {
+                let (ba, rest) = mb.split_at_mut(144);
+                let (bb, rest) = rest.split_at_mut(144);
+                let (c0b, c1b) = rest.split_at_mut(72);
+                let mut bytes = [0i8; 160];
+                rng.shaped_bytes(&mut bytes);
+                noise::fill(ba, &tables::NOISE_LUMA_M2, &bytes[0..64], amps, false, 5);
+                noise::fill(bb, &tables::NOISE_LUMA_M2, &bytes[64..128], amps, false, 5);
+                noise::fill(
+                    c0b,
+                    &tables::NOISE_CHROMA0_M2,
+                    &bytes[128..160],
+                    amps,
+                    true,
+                    4,
+                );
+                noise::fill(
+                    c1b,
+                    &tables::NOISE_CHROMA1_M2,
+                    &bytes[128..160],
+                    amps,
+                    true,
+                    4,
+                );
+                clock.lap(Stage::Noise);
+                let mut block = |b: &mut [i16], luma: bool, pred: i32| {
+                    let (qv, scan, part, maxpos) = if luma {
+                        (
+                            &q.luma,
+                            &tables::SCAN_LUMA_M2[..],
+                            &tables::PART_LUMA_M2[..],
+                            143,
+                        )
+                    } else {
+                        (
+                            &q.chroma,
+                            &tables::SCAN_CHROMA_M2[..],
+                            &tables::PART_CHROMA_M2[..],
+                            71,
+                        )
+                    };
+                    decode_block_banded(
+                        b,
+                        qv,
                         &mut streams,
                         &mut cur,
-                        &tables::SCAN_LUMA_M2,
-                        &tables::PART_LUMA_M2,
-                        143,
-                        py,
+                        scan,
+                        part,
+                        maxpos,
+                        pred,
                         false,
+                    )
+                };
+                py = block(ba, true, py);
+                py = block(bb, true, py);
+                pc0 = block(c0b, false, pc0);
+                pc1 = block(c1b, false, pc1);
+                if pc1 == FAILED {
+                    tc.decoded = i + 1;
+                    break;
+                }
+                if h.side_codes {
+                    let v = streams[0].read(16);
+                    tc.side[2 * i] = v as u8;
+                    tc.side[2 * i + 1] = (v >> 8) as u8;
+                }
+                clock.lap(Stage::Entropy);
+            }
+        }
+    }
+    let _ = (py, pc0);
+    tc
+}
+
+/// Inverse-transform the decoded macroblocks of a tile's coefficients into
+/// `out` (sized for the tile, zeroed) and deblock the tile's interior.
+pub fn transform_tile(ctx: &FrameContext<'_>, tc: &TileCoefficients, out: &mut TileOutput) {
+    let h = ctx.header;
+    let mut clock = Clock::start();
+    let n = mb_coefficients(h.mode);
+    let (mbw, mbh) = (tc.mbw, tc.mbh);
+    let width = out.width;
+    let cs = out.chroma_width;
+    for (i, mb) in tc.blocks.chunks_exact(n).take(tc.decoded).enumerate() {
+        let (my, mx) = (i / mbw, i % mbw);
+        match h.mode {
+            Mode::Classic => {
+                let yo = (8 * my) * width + 16 * mx;
+                idct::luma8x8_v1(mb[..64].try_into().unwrap(), &mut out.luma[yo..], width);
+                idct::luma8x8_v1(
+                    mb[64..128].try_into().unwrap(),
+                    &mut out.luma[yo + 8..],
+                    width,
+                );
+                let co = (4 * my) * cs + 8 * mx;
+                let (c0, c1) = out.chroma.split_at_mut(1);
+                idct::chroma8x4x2_v1(
+                    mb[128..].try_into().unwrap(),
+                    &mut c0[0][co..],
+                    &mut c1[0][co..],
+                    cs,
+                );
+            }
+            Mode::Banded | Mode::FourColor => {
+                let rs: &[f32; 8] = ctx.scales.luma_h[..8].try_into().unwrap();
+                let cs8: &[f32; 8] = ctx.scales.luma_v[..8].try_into().unwrap();
+                let s8: &[f32; 8] = ctx.scales.chroma_h[..8].try_into().unwrap();
+                let t4: &[f32; 4] = ctx.scales.chroma_v[..4].try_into().unwrap();
+                let yo = (8 * my) * width + 16 * mx;
+                idct::luma8x8_v5(
+                    mb[..64].try_into().unwrap(),
+                    rs,
+                    cs8,
+                    &mut out.luma[yo..],
+                    width,
+                );
+                idct::luma8x8_v5(
+                    mb[64..128].try_into().unwrap(),
+                    rs,
+                    cs8,
+                    &mut out.luma[yo + 8..],
+                    width,
+                );
+                let co = (4 * my) * cs + 8 * mx;
+                for (p, b) in mb[128..].chunks_exact(32).enumerate() {
+                    idct::chroma8x4_v5(b.try_into().unwrap(), s8, t4, &mut out.chroma[p][co..], cs);
+                }
+            }
+            Mode::Large => {
+                let sc = &ctx.scales;
+                let yo = (12 * my) * width + 24 * mx;
+                idct::luma12x12(
+                    mb[..144].try_into().unwrap(),
+                    &sc.luma_h,
+                    &sc.luma_v,
+                    &mut out.luma[yo..],
+                    width,
+                );
+                idct::luma12x12(
+                    mb[144..288].try_into().unwrap(),
+                    &sc.luma_h,
+                    &sc.luma_v,
+                    &mut out.luma[yo + 12..],
+                    width,
+                );
+                let co = (6 * my) * cs + 12 * mx;
+                for (p, b) in mb[288..].chunks_exact(72).enumerate() {
+                    idct::chroma12x6(
+                        b.try_into().unwrap(),
+                        &sc.chroma_h,
+                        &sc.chroma_v,
+                        &mut out.chroma[p][co..],
+                        cs,
                     );
-                    py = decode_block_banded(
-                        &mut bb,
-                        &q.luma,
-                        &mut streams,
-                        &mut cur,
-                        &tables::SCAN_LUMA_M2,
-                        &tables::PART_LUMA_M2,
-                        143,
-                        py,
-                        false,
-                    );
-                    pc0 = decode_block_banded(
-                        &mut c0b,
-                        &q.chroma,
-                        &mut streams,
-                        &mut cur,
-                        &tables::SCAN_CHROMA_M2,
-                        &tables::PART_CHROMA_M2,
-                        71,
-                        pc0,
-                        false,
-                    );
-                    pc1 = decode_block_banded(
-                        &mut c1b,
-                        &q.chroma,
-                        &mut streams,
-                        &mut cur,
-                        &tables::SCAN_CHROMA_M2,
-                        &tables::PART_CHROMA_M2,
-                        71,
-                        pc1,
-                        false,
-                    );
-                    clock.lap(Stage::Entropy);
-                    let yo = (12 * my) * width + 24 * mx;
-                    idct::luma12x12(&ba, hs, vs, &mut out.luma[yo..], width);
-                    idct::luma12x12(&bb, hs, vs, &mut out.luma[yo + 12..], width);
-                    let co = (6 * my) * cs + 12 * mx;
-                    idct::chroma12x6(&c0b, ch, cv, &mut out.chroma[0][co..], cs);
-                    idct::chroma12x6(&c1b, ch, cv, &mut out.chroma[1][co..], cs);
-                    clock.lap(Stage::Transform);
-                    if pc1 == FAILED {
-                        out.complete = false;
-                        break 'rows;
-                    }
-                    if h.side_codes {
-                        let v = streams[0].read(16);
-                        let i = (my * mbw + mx) * 2;
-                        out.side[i] = v as u8;
-                        out.side[i + 1] = (v >> 8) as u8;
-                    }
-                    clock.lap(Stage::Entropy);
                 }
             }
         }
     }
-    let _ = pc0;
-    let mut plane = Plane {
-        y: &mut out.luma,
-        stride: width,
-    };
+    clock.lap(Stage::Transform);
+    out.side.copy_from_slice(&tc.side);
+    out.complete = tc.decoded == mbw * mbh;
     let side = SideCodes {
         data: &out.side,
         mbs_x: mbw,
-        bytes_per_mb: side_bytes,
+        bytes_per_mb: h.side_bytes(),
+    };
+    let mut plane = Plane {
+        y: &mut out.luma,
+        stride: width,
     };
     if h.mode == Mode::Large {
         deblock::tile_large(&mut plane, &side, &ctx.weights, 24, 0, 0, mbw, mbh);
@@ -554,7 +648,6 @@ pub fn decode_tile(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileOutput {
         deblock::tile_16x8(&mut plane, &side, &ctx.weights, 0, 0, mbw, mbh);
     }
     clock.lap(Stage::TileDeblock);
-    out
 }
 
 /// Decode the macroblocks of a classic-mode tile at a reduced scale
