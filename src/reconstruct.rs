@@ -157,11 +157,56 @@ impl Rgb {
         3 * crop.width * crop.height
     }
 
+    /// The same image as three planes, R, G and B.
+    pub fn to_planar(&self) -> RgbPlanes {
+        let n = self.width * self.height;
+        let mut planes: [Vec<f32>; 3] = std::array::from_fn(|_| Vec::with_capacity(n));
+        for px in self.data[..3 * n].chunks_exact(3) {
+            for (plane, &v) in planes.iter_mut().zip(px) {
+                plane.push(v);
+            }
+        }
+        RgbPlanes {
+            width: self.width,
+            height: self.height,
+            planes,
+            black: self.black,
+        }
+    }
+
     /// The pixel at `(x, y)`.
     #[inline]
     pub fn pixel(&self, x: usize, y: usize) -> [f32; 3] {
         let i = 3 * (y * self.width + x);
         [self.data[i], self.data[i + 1], self.data[i + 2]]
+    }
+}
+
+/// Linear camera RGB like [`Rgb`], as three planes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RgbPlanes {
+    /// Width in pixels.
+    pub width: usize,
+    /// Height in pixels.
+    pub height: usize,
+    /// The R, G and B planes, each `width * height` samples, row-major.
+    pub planes: [Vec<f32>; 3],
+    /// Black level of the samples.
+    pub black: f32,
+}
+
+impl RgbPlanes {
+    /// Samples (`width * height`) of each plane of the RGB of a crop, the
+    /// size each output plane of [`convert_planar_into`] needs.
+    pub fn len_for(crop: Rect) -> usize {
+        crop.width * crop.height
+    }
+
+    /// The pixel at `(x, y)`.
+    #[inline]
+    pub fn pixel(&self, x: usize, y: usize) -> [f32; 3] {
+        let i = y * self.width + x;
+        [self.planes[0][i], self.planes[1][i], self.planes[2][i]]
     }
 }
 
@@ -697,55 +742,92 @@ pub fn interpolate_into(frame: &Frame, p: &CameraParams, out: &mut Planes) -> Re
     Ok(())
 }
 
+/// Where the conversion writes: one interleaved RGB buffer, or one buffer
+/// per channel. Each holds at least the samples of the output.
+enum RgbOut<'a> {
+    Interleaved(&'a mut [f32]),
+    Planar([&'a mut [f32]; 3]),
+}
+
 /// Per-pixel conversion of full-size planes to linear RGB, written to
-/// `data`: `yk`, `c0`, `c1` return the luma and colour differences of
-/// output pixel `(xi, ri)`.
+/// `out`: `yk`, `c0`, `c1` return the luma and colour differences of
+/// output pixel `(xi, ri)`. Both layouts run the same per-pixel arithmetic,
+/// so their values are identical.
 fn convert_with<Fy, F0, F1>(
     p: &CameraParams,
     linear: bool,
     width: usize,
     height: usize,
     (yk, c0, c1): (Fy, F0, F1),
-    data: &mut [f32],
+    out: RgbOut<'_>,
 ) where
     Fy: Fn(usize, usize) -> f32 + Sync,
     F0: Fn(usize, usize) -> f32 + Sync,
     F1: Fn(usize, usize) -> f32 + Sync,
 {
-    let (a, b) = p.ycc;
-    let data = &mut data[..width * height * 3];
-    let kernel = |(ri, row): (usize, &mut [f32])| {
-        for xi in 0..width {
-            let y = yk(xi, ri);
-            let mut u = c0(xi, ri);
-            let mut v = c1(xi, ri);
-            if let Some(sc) = &p.shadow_chroma {
-                let d = y - sc.black;
-                let t = ((d - sc.start) * sc.slope).clamp(0.0, 1.0);
-                let t = (sc.offset + t * sc.gain).clamp(0.0, 1.0);
-                u = t * (sc.target0 * d - u) + u;
-                v = t * (d * sc.target1 - v) + v;
-            }
-            let mut rgb = [
-                (y + b * u + a * v).clamp(0.0, p.code_max),
-                (y + b * u + b * v).clamp(0.0, p.code_max),
-                (y + a * u + b * v).clamp(0.0, p.code_max),
-            ];
-            if !linear {
-                for c in &mut rgb {
-                    *c = p.decompand.eval_clamped(*c);
-                }
-            }
-            row[3 * xi..3 * xi + 3].copy_from_slice(&rgb);
-        }
-    };
-    #[cfg(feature = "parallel")]
-    {
-        use rayon::prelude::*;
-        data.par_chunks_mut(width * 3).enumerate().for_each(kernel);
+    if width == 0 {
+        return;
     }
-    #[cfg(not(feature = "parallel"))]
-    data.chunks_mut(width * 3).enumerate().for_each(kernel);
+    let (a, b) = p.ycc;
+    let pixel = |xi: usize, ri: usize| -> [f32; 3] {
+        let y = yk(xi, ri);
+        let mut u = c0(xi, ri);
+        let mut v = c1(xi, ri);
+        if let Some(sc) = &p.shadow_chroma {
+            let d = y - sc.black;
+            let t = ((d - sc.start) * sc.slope).clamp(0.0, 1.0);
+            let t = (sc.offset + t * sc.gain).clamp(0.0, 1.0);
+            u = t * (sc.target0 * d - u) + u;
+            v = t * (d * sc.target1 - v) + v;
+        }
+        let mut rgb = [
+            (y + b * u + a * v).clamp(0.0, p.code_max),
+            (y + b * u + b * v).clamp(0.0, p.code_max),
+            (y + a * u + b * v).clamp(0.0, p.code_max),
+        ];
+        if !linear {
+            for c in &mut rgb {
+                *c = p.decompand.eval_clamped(*c);
+            }
+        }
+        rgb
+    };
+    let n = width * height;
+    match out {
+        RgbOut::Interleaved(data) => {
+            for_rows(&mut data[..3 * n], 3 * width, |ri, row| {
+                for xi in 0..width {
+                    row[3 * xi..3 * xi + 3].copy_from_slice(&pixel(xi, ri));
+                }
+            });
+        }
+        RgbOut::Planar([r, g, b]) => {
+            type Rows<'r> = (usize, ((&'r mut [f32], &'r mut [f32]), &'r mut [f32]));
+            let row = |(ri, ((rr, gr), br)): Rows<'_>| {
+                for xi in 0..width {
+                    let [vr, vg, vb] = pixel(xi, ri);
+                    (rr[xi], gr[xi], br[xi]) = (vr, vg, vb);
+                }
+            };
+            #[cfg(feature = "parallel")]
+            {
+                use rayon::prelude::*;
+                r[..n]
+                    .par_chunks_mut(width)
+                    .zip(g[..n].par_chunks_mut(width))
+                    .zip(b[..n].par_chunks_mut(width))
+                    .enumerate()
+                    .for_each(row);
+            }
+            #[cfg(not(feature = "parallel"))]
+            r[..n]
+                .chunks_mut(width)
+                .zip(g[..n].chunks_mut(width))
+                .zip(b[..n].chunks_mut(width))
+                .enumerate()
+                .for_each(row);
+        }
+    }
 }
 
 fn check_crop(w: usize, h: usize, crop: Rect) -> Result<()> {
@@ -800,7 +882,54 @@ pub fn convert_into(planes: &Planes, p: &CameraParams, crop: Rect, out: &mut [f3
             |x, r| pl.c0.at(crop.x + x, crop.y + r),
             |x, r| pl.c1.at(crop.x + x, crop.y + r),
         ),
-        out,
+        RgbOut::Interleaved(out),
+    );
+    Ok(())
+}
+
+/// [`convert`] with the result as three planes, R, G and B, each row-major
+/// and tightly packed, the layout GPU uploads and many raw developers want.
+/// The values are identical to the interleaved form.
+pub fn convert_planar(planes: &Planes, p: &CameraParams, crop: Rect) -> Result<RgbPlanes> {
+    let n = crop.width * crop.height;
+    let mut out: [Vec<f32>; 3] = std::array::from_fn(|_| vec![0f32; n]);
+    let [r, g, b] = &mut out;
+    convert_planar_into(planes, p, crop, [r, g, b])?;
+    Ok(RgbPlanes {
+        width: crop.width,
+        height: crop.height,
+        planes: out,
+        black: p.black,
+    })
+}
+
+/// [`convert_planar`] into caller-owned R, G and B planes, each holding at
+/// least `crop.width * crop.height` samples ([`RgbPlanes::len_for`]); the
+/// first that many of each are written. Returns
+/// [`Error::InvalidArgument`] when a plane is too small or the crop lies
+/// outside the planes.
+pub fn convert_planar_into(
+    planes: &Planes,
+    p: &CameraParams,
+    crop: Rect,
+    out: [&mut [f32]; 3],
+) -> Result<()> {
+    check_crop(planes.width(), planes.height(), crop)?;
+    for plane in &out {
+        check_len(plane.len(), RgbPlanes::len_for(crop))?;
+    }
+    let pl = planes;
+    convert_with(
+        p,
+        pl.linear,
+        crop.width,
+        crop.height,
+        (
+            |x, r| pl.luma.at(crop.x + x, crop.y + r),
+            |x, r| pl.c0.at(crop.x + x, crop.y + r),
+            |x, r| pl.c1.at(crop.x + x, crop.y + r),
+        ),
+        RgbOut::Planar(out),
     );
     Ok(())
 }
@@ -1160,7 +1289,7 @@ pub fn reconstruct_desqueezed(
         crop.width,
         rows,
         (|x, r| fy.at(x, r), |x, r| l0.at(x, r), |x, r| l1.at(x, r)),
-        &mut data,
+        RgbOut::Interleaved(&mut data),
     );
     Ok(Rgb {
         width: crop.width,

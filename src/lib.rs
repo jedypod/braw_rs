@@ -53,7 +53,8 @@ pub use decoder::{
 pub use error::{Error, Result};
 pub use header::{FrameHeader, Mode};
 pub use reconstruct::{
-    CameraParams, Desqueeze, Planes, Rgb, reconstruct as reconstruct_rgb, reconstruct_desqueezed,
+    CameraParams, Desqueeze, Planes, Rgb, RgbPlanes, reconstruct as reconstruct_rgb,
+    reconstruct_desqueezed,
 };
 pub use scale::Scale;
 
