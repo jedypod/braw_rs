@@ -1,13 +1,17 @@
-// Inverse transforms and deblocking of a full-scale picture on the GPU,
-// operation for operation the host's (src/idct.rs and src/deblock.rs).
+// Inverse transforms and deblocking of a picture on the GPU, at any decode
+// scale, operation for operation the host's (src/idct.rs, src/tile.rs and
+// src/deblock.rs).
 //
 // The transform pass runs one invocation per coefficient block and writes
-// the block's samples; every block starts at an even column, so each
-// invocation writes whole 32-bit words of the two-per-word planes. Every
-// product is rounded before it is added (`m`), as on the host, which uses
-// no fused multiply-adds.
+// the block's samples; every block's output starts at an even column and
+// is an even number of samples wide, so each invocation writes whole
+// 32-bit words of the two-per-word planes. (The one exception, the
+// one-sample luma blocks of the classic layout's eighth scale, are
+// transformed in pairs.) Every product is rounded before it is added
+// (`m`), as on the host, which uses no fused multiply-adds.
 //
-// The deblocking passes run one invocation per macroblock, one pass per
+// The deblocking passes, at the full scale and the half scale of the large
+// layout, run one invocation per macroblock, one pass per
 // step of the host's order: the edges inside the tiles (horizontal, then
 // vertical), then the tile boundaries (horizontal edges, vertical edges in
 // the first and in the last macroblock row of every tile row, vertical
@@ -16,7 +20,9 @@
 // result does not depend on the order of the invocations and equals the
 // host's sequential filter.
 //
-// PRESCALE_LUMA and PRESCALE_CHROMA are inserted by the host.
+// PRESCALE_LUMA, PRESCALE_CHROMA and the constants of the classic layout's
+// reduced transforms (H4_*, H2_*, C4_*, E8_*, EIGHTH_ROUND) are inserted
+// by the host.
 
 struct Params {
     // 0 classic, 1 banded, 2 four-colour, 3 large.
@@ -33,19 +39,24 @@ struct Params {
     mb_rows: u32,
     // Deblocking step of this block of parameters, 0..5.
     step: u32,
-    // Blocks per macroblock.
+    // Invocations of the transform pass per macroblock.
     blocks: u32,
-    pad0: u32,
+    // Decode scale: 0 full, 1 half, 2 quarter, 3 eighth.
+    scale: u32,
     // Deblocking weights (w1, w2) by two-bit side code.
     weights: vec4<u32>,
     weights2: vec4<u32>,
     // First macroblock column of every tile column, and the macroblock
     // count after the last.
     col_mb: array<vec4<u32>, 8>,
+    // Transform scales, of the reduced transform at a reduced scale.
     luma_h: array<vec4<f32>, 3>,
     luma_v: array<vec4<f32>, 3>,
     chroma_h: array<vec4<f32>, 3>,
     chroma_v: array<vec4<f32>, 2>,
+    // Macroblock size at the decode scale: luma width and height, chroma
+    // width and height.
+    mb: vec4<u32>,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -461,6 +472,297 @@ fn chroma12x6(base: u32, plane: u32, x0: u32, y0: u32) {
     }
 }
 
+// --- reduced scales: the classic layout ---------------------------------------
+
+// The host's truncation to i32 like a packed conversion: out of range gives
+// i32::MIN.
+fn cvtt(z: f32) -> i32 {
+    if z >= 2147483648.0f || z <= -2147483904.0f {
+        return -2147483647i - 1i;
+    }
+    return i32(z);
+}
+
+// Luma of the half and quarter scales: truncated, saturated to 16 bits and
+// limited to 4095, a negative value kept as its 16-bit pattern.
+fn luma_out_reduced(z: f32) -> u32 {
+    return u32(min(clamp(cvtt(z), -32768, 32767), 4095)) & 65535u;
+}
+
+// A zero the compiler cannot see, for the host's product by zero.
+fn zero_f32() -> f32 {
+    return bitcast<f32>(opaque_zero());
+}
+
+// 8 coefficients to 4 outputs, pairwise averages of the 8-point inverse;
+// the second pass sums the odd terms in two pairs.
+fn fold8to4(c: array<f32, 8>, second: bool) -> array<f32, 4> {
+    let e = o(m(c[2], H4_1[2]) + m(c[6], H4_1[6]));
+    var o0: f32;
+    var o1: f32;
+    if second {
+        o0 = o(o(m(c[1], H4_1[1]) + m(c[3], H4_1[3])) + o(m(c[5], H4_1[5]) + m(c[7], H4_1[7])));
+        o1 = o(o(m(c[1], H4_2[1]) + m(c[3], H4_2[3])) + o(m(c[5], H4_2[5]) + m(c[7], H4_2[7])));
+    } else {
+        o0 = o(o(o(m(c[1], H4_1[1]) + m(c[3], H4_1[3])) + m(c[5], H4_1[5])) + m(c[7], H4_1[7]));
+        o1 = o(o(o(m(c[1], H4_2[1]) + m(c[3], H4_2[3])) + m(c[5], H4_2[5])) + m(c[7], H4_2[7]));
+    }
+    let d = c[0];
+    let dp = o(d + e);
+    let dm = o(d - e);
+    return array<f32, 4>(o(dp + o0), o(dm + o1), o(dm - o1), o(dp - o0));
+}
+
+// Luma 8x8 of stream versions 1-2 to its 4x4 half-scale output.
+fn luma_v1_half(base: u32, x0: u32, y0: u32) {
+    var h: array<array<f32, 8>, 4>;
+    for (var b = 0u; b < 8u; b++) {
+        var c: array<f32, 8>;
+        for (var a = 0u; a < 8u; a++) {
+            c[a] = coef(base + 8u * a + b);
+        }
+        c[0] = m(c[0], H4_0);
+        let r = fold8to4(c, false);
+        for (var n = 0u; n < 4u; n++) {
+            h[n][b] = r[n];
+        }
+    }
+    var out: array<array<u32, 4>, 4>;
+    for (var n = 0u; n < 4u; n++) {
+        var c = h[n];
+        c[0] = o(m(c[0], H4_0) + LEVEL_SHIFT);
+        let rows = fold8to4(c, true);
+        for (var r = 0u; r < 4u; r++) {
+            out[r][n] = luma_out_reduced(rows[r]);
+        }
+    }
+    for (var r = 0u; r < 4u; r++) {
+        put_luma(x0, y0 + r, out[r][0], out[r][1]);
+        put_luma(x0 + 2u, y0 + r, out[r][2], out[r][3]);
+    }
+}
+
+// Luma 8x8 of stream versions 1-2 to its 2x2 quarter-scale output.
+fn luma_v1_quarter(base: u32, x0: u32, y0: u32) {
+    var h: array<array<f32, 8>, 2>;
+    for (var b = 0u; b < 8u; b++) {
+        let d = m(coef(base + b), H4_0);
+        let od = o(o(o(m(coef(base + 8u + b), H2_1) - m(coef(base + 24u + b), H2_3))
+            + m(coef(base + 40u + b), H2_5)) - m(coef(base + 56u + b), H2_7));
+        h[0][b] = o(d + od);
+        h[1][b] = o(d - od);
+    }
+    var out: array<array<u32, 2>, 2>;
+    for (var n = 0u; n < 2u; n++) {
+        let g = h[n];
+        let l0 = o(m(g[0], H4_0) + m(g[4], zero_f32()));
+        let l1 = o(m(g[1], H2_1) + m(g[5], H2_5));
+        let l3 = o(m(g[3], -H2_3) + m(g[7], -H2_7));
+        let l1n = o(m(g[1], -H2_1) + m(g[5], -H2_5));
+        let l3n = o(m(g[3], H2_3) + m(g[7], H2_7));
+        out[0][n] = luma_out_reduced(o(o(o(l0 + l1) + l3) + LEVEL_SHIFT));
+        out[1][n] = luma_out_reduced(o(o(o(l0 + l1n) + l3n) + LEVEL_SHIFT));
+    }
+    put_luma(x0, y0, out[0][0], out[0][1]);
+    put_luma(x0, y0 + 1u, out[1][0], out[1][1]);
+}
+
+// The single eighth-scale sample of a luma block of versions 1-2, from its
+// dequantised DC.
+fn luma1x1(dc: f32) -> u32 {
+    let z = o(m(dc, 0.125f) + LEVEL_SHIFT);
+    return u32(i32(select(min(z, 4095.0f), 0.0f, z < 0.0f)));
+}
+
+// Both luma blocks of a classic macroblock at the eighth scale: their DCs
+// at `base` and `base + 1`.
+fn luma_v1_eighth(base: u32, x0: u32, y0: u32) {
+    put_luma(x0, y0, luma1x1(coef(base)), luma1x1(coef(base + 1u)));
+}
+
+// Chroma 8x4 of versions 1-2, one plane, to its 4x2 quarter-scale output.
+fn chroma_v1_quarter(base: u32, plane: u32, x0: u32, y0: u32) {
+    var h: array<array<f32, 4>, 4>;
+    for (var b = 0u; b < 4u; b++) {
+        var c: array<f32, 8>;
+        for (var a = 0u; a < 8u; a++) {
+            c[a] = coef(base + 4u * a + b);
+        }
+        c[0] = m(c[0], H4_0);
+        let r = fold8to4(c, false);
+        for (var n = 0u; n < 4u; n++) {
+            h[n][b] = r[n];
+        }
+    }
+    var out: array<array<u32, 4>, 2>;
+    for (var n = 0u; n < 4u; n++) {
+        let g = h[n];
+        let v0 = m(g[0], C4_0);
+        let v1 = m(g[1], C4_1);
+        let s = o(v0 + v1);
+        let d = o(v0 - v1);
+        let t = m(g[3], C4_3);
+        out[0][n] = chroma_out(o(s - t), -2048, 2047);
+        out[1][n] = chroma_out(o(t + d), -2048, 2047);
+    }
+    for (var r = 0u; r < 2u; r++) {
+        put_chroma(plane, x0, y0 + r, out[r][0], out[r][1]);
+        put_chroma(plane, x0 + 2u, y0 + r, out[r][2], out[r][3]);
+    }
+}
+
+// The eighth-scale chroma output: half away from zero with a bias just
+// under one half, truncated and clamped.
+fn chroma_out_eighth(x: f32) -> u32 {
+    let bias = select(EIGHTH_ROUND, -EIGHTH_ROUND, (bitcast<u32>(x) >> 31u) == 1u);
+    let t = trunc(o(x + bias));
+    return u32(i32(select(min(t, 2047.0f), -2048.0f, t < -2048.0f))) & 65535u;
+}
+
+// Chroma of versions 1-2, one plane, to its two eighth-scale samples: the
+// coefficients at positions 0, 4, 12, 20 and 28, in that order at `base`.
+fn chroma_v1_eighth(base: u32, plane: u32, x0: u32, y0: u32) {
+    let f = o(o(m(coef(base + 1u), E8_4) + m(coef(base + 3u), E8_20))
+        + o(m(coef(base + 2u), E8_12) - m(coef(base + 4u), E8_28)));
+    let d = m(coef(base), E8_0);
+    put_chroma(plane, x0, y0, chroma_out_eighth(o(d + f)), chroma_out_eighth(o(d - f)));
+}
+
+// --- reduced scales: the banded, four-colour and large layouts ---------------
+
+// The 1-, 2-, 4- or 8-point kernel of the reduced transforms on the first
+// `len` values of `x`.
+fn reduced_kernel(x: array<f32, 8>, len: u32) -> array<f32, 8> {
+    var out = x;
+    switch len {
+        case 2u: {
+            out[0] = o(x[0] + x[1]);
+            out[1] = o(x[0] - x[1]);
+        }
+        case 4u: {
+            let s = o(x[0] + x[2]);
+            let d = o(x[0] - x[2]);
+            let t = m(o(x[1] - x[3]), KH);
+            let u = o(o(x[1] + x[3]) + t);
+            out[0] = o(s + u);
+            out[1] = o(d + t);
+            out[2] = o(d - t);
+            out[3] = o(s - u);
+        }
+        case 8u: {
+            out = idct8_v5(x);
+        }
+        default: {}
+    }
+    return out;
+}
+
+// Scale `i` of the reduced transform's first (`second` false) or second
+// pass, of the luma or the chroma.
+fn reduced_scale(chroma: bool, second: bool, i: u32) -> f32 {
+    if chroma {
+        if second {
+            return params.chroma_v[i / 4u][i % 4u];
+        }
+        return sv(params.chroma_h, i);
+    }
+    if second {
+        return sv(params.luma_v, i);
+    }
+    return sv(params.luma_h, i);
+}
+
+// The separable reduced transform of an `na` x `nb` block at `base`
+// (`coef[nb*a + b]`): samples `z[row][column]`, `nb` rows of `na`.
+fn reduced_2d(base: u32, na: u32, nb: u32, chroma: bool) -> array<array<f32, 8>, 8> {
+    var t: array<array<f32, 8>, 8>;
+    for (var b = 0u; b < nb; b++) {
+        var k: array<f32, 8>;
+        for (var a = 0u; a < na; a++) {
+            k[a] = m(coef(base + nb * a + b), reduced_scale(chroma, false, a));
+        }
+        let r = reduced_kernel(k, na);
+        for (var n = 0u; n < na; n++) {
+            t[n][b] = r[n];
+        }
+    }
+    var z: array<array<f32, 8>, 8>;
+    for (var n = 0u; n < na; n++) {
+        var k: array<f32, 8>;
+        for (var b = 0u; b < nb; b++) {
+            k[b] = m(t[n][b], reduced_scale(chroma, true, b));
+        }
+        let r = reduced_kernel(k, nb);
+        for (var row = 0u; row < nb; row++) {
+            z[row][n] = r[row];
+        }
+    }
+    return z;
+}
+
+// A reduced `n` x `n` luma block.
+fn luma_reduced(base: u32, n: u32, x0: u32, y0: u32) {
+    let z = reduced_2d(base, n, n, false);
+    for (var r = 0u; r < n; r++) {
+        for (var c = 0u; c < n; c += 2u) {
+            put_luma(x0 + c, y0 + r, luma_out(z[r][c]), luma_out(z[r][c + 1u]));
+        }
+    }
+}
+
+// A reduced chroma block, `cb` rows of `ca` samples.
+fn chroma_reduced(base: u32, plane: u32, ca: u32, cb: u32, x0: u32, y0: u32) {
+    let z = reduced_2d(base, ca, cb, true);
+    for (var r = 0u; r < cb; r++) {
+        for (var c = 0u; c < ca; c += 2u) {
+            put_chroma(plane, x0 + c, y0 + r, chroma_out(z[r][c], -2048, 2047),
+                chroma_out(z[r][c + 1u], -2048, 2047));
+        }
+    }
+}
+
+// The blocks of a classic macroblock at a reduced scale.
+fn classic_reduced(base: u32, block: u32, mx: u32, my: u32) {
+    switch params.scale {
+        case 1u: {
+            if block < 2u {
+                luma_v1_half(base + 64u * block, 8u * mx + 4u * block, 4u * my);
+            } else {
+                // the chroma keeps its full resolution
+                chroma8x4x2_v1(base + 128u, 8u * mx, 4u * my);
+            }
+        }
+        case 2u: {
+            if block < 2u {
+                luma_v1_quarter(base + 64u * block, 4u * mx + 2u * block, 2u * my);
+            } else {
+                chroma_v1_quarter(base + 128u + 32u * (block - 2u), block - 2u, 4u * mx, 2u * my);
+            }
+        }
+        default: {
+            if block == 0u {
+                luma_v1_eighth(base, 2u * mx, my);
+            } else {
+                chroma_v1_eighth(base + 2u + 5u * (block - 1u), block - 1u, 2u * mx, my);
+            }
+        }
+    }
+}
+
+// The blocks of a banded, four-colour or large macroblock at a reduced
+// scale: `n` x `n` luma blocks, chroma blocks the macroblock's chroma size.
+fn banded_reduced(base: u32, block: u32, mx: u32, my: u32) {
+    let g = params.mb;
+    let n = g.x / 2u;
+    let ny = n * n;
+    if block < 2u {
+        luma_reduced(base + ny * block, n, g.x * mx + n * block, g.y * my);
+    } else {
+        chroma_reduced(base + 2u * ny + g.z * g.w * (block - 2u), block - 2u, g.z, g.w,
+            g.z * mx, g.w * my);
+    }
+}
+
 // One invocation per block of every decoded macroblock.
 @compute @workgroup_size(64)
 fn transform(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
@@ -477,6 +779,14 @@ fn transform(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgrou
     let mx = mb % params.mbs_x;
     let my = mb / params.mbs_x;
     let base = mb * params.mb_values;
+    if params.scale != 0u {
+        if params.mode == 0u {
+            classic_reduced(base, block, mx, my);
+        } else {
+            banded_reduced(base, block, mx, my);
+        }
+        return;
+    }
     switch params.mode {
         case 0u: {
             if block < 2u {
@@ -557,15 +867,20 @@ fn vedge(y: u32, x: u32, w: vec2<u32>) {
     store_pair(x, y, nq, qq);
 }
 
-// Horizontal edges of a macroblock at its top row.
+// Horizontal edges of a macroblock at its top row. A large-layout
+// macroblock is `px` samples wide (24 at the full scale, 16 at the half)
+// and `px / 2` high, its edges four segments of `px / 4`.
 fn hedges_mb(mx: u32, my: u32) {
     let mb = my * params.mbs_x + mx;
     let s0 = side_byte(mb, 0u);
     if params.mode == 3u {
         let s1 = side_byte(mb, 1u);
+        let px = params.mb.x;
+        let ph = params.mb.y;
+        let seg = px / 4u;
         let codes = array<u32, 4>(s0 >> 6u, (s0 >> 4u) & 3u, s1 >> 6u, (s1 >> 4u) & 3u);
         for (var k = 0u; k < 4u; k++) {
-            hedge(12u * my, 24u * mx + 6u * k, 6u, weight(codes[k]));
+            hedge(ph * my, px * mx + seg * k, seg, weight(codes[k]));
         }
     } else {
         hedge(8u * my, 16u * mx, 8u, weight(s0 >> 6u));
@@ -579,11 +894,13 @@ fn vedges_mb(mx: u32, my: u32) {
     let s0 = side_byte(mb, 0u);
     if params.mode == 3u {
         let s1 = side_byte(mb, 1u);
+        let px = params.mb.x;
+        let ph = params.mb.y;
         let e = array<u32, 4>((s0 >> 2u) & 3u, s0 & 3u, (s1 >> 2u) & 3u, s1 & 3u);
-        for (var yy = 0u; yy < 12u; yy++) {
-            let half = select(0u, 1u, yy >= 6u);
-            vedge(12u * my + yy, 24u * mx + 12u, weight(e[half]));
-            vedge(12u * my + yy, 24u * mx + 24u, weight(e[2u + half]));
+        for (var yy = 0u; yy < ph; yy++) {
+            let half = select(0u, 1u, yy >= ph / 2u);
+            vedge(ph * my + yy, px * mx + px / 2u, weight(e[half]));
+            vedge(ph * my + yy, px * mx + px, weight(e[2u + half]));
         }
     } else {
         let wi = weight((s0 >> 4u) & 3u);

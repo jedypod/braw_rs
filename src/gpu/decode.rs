@@ -1,5 +1,6 @@
 //! The inverse transforms and deblocking on the GPU: [`crate::decoder::transform`],
-//! operation for operation, from a host [`Coefficients`] stage.
+//! operation for operation, from a host [`Coefficients`] stage at any
+//! decode scale.
 
 use super::{
     BufferRequest, FrameShape, GpuError, GpuPipelines, Part, Slot, Staging, Upload, bind,
@@ -9,8 +10,8 @@ use super::{
 use crate::decoder::{Coefficients, DecodeOptions, Frame};
 use crate::error::Error;
 use crate::header::{FrameHeader, Mode};
-use crate::scale::Scale;
-use crate::tile::Scales;
+use crate::scale::{Scale, has_deblocking, mb_geometry};
+use crate::tile::{Reduced, Scales};
 
 /// Records uploads into an encoder.
 type Uploader<'a> =
@@ -19,7 +20,7 @@ type Uploader<'a> =
 /// Invocations per workgroup of both passes.
 const GROUP: u32 = 64;
 /// 32-bit words of one parameter block.
-const PARAMS_WORDS: usize = 96;
+const PARAMS_WORDS: usize = 100;
 /// Deblocking steps, one parameter block each (the transform uses the
 /// first).
 const STEPS: usize = 6;
@@ -34,19 +35,47 @@ pub(super) struct Pipelines {
     deblock: wgpu::ComputePipeline,
 }
 
-/// Constant tables of the transform shader, from the host's tables.
+/// Constant tables of the transform shader, from the host's tables and
+/// transform constants.
 fn tables() -> String {
+    use crate::idct::{
+        C4_0, C4_1, C4_3, E8_0, E8_4, E8_12, E8_20, E8_28, EIGHTH_ROUND, H2_1, H2_3, H2_5, H2_7,
+        H4_0, H4_1, H4_2,
+    };
     let list = |v: &[f32]| {
         v.iter()
             .map(|&x| f32_constant(x))
             .collect::<Vec<_>>()
             .join(", ")
     };
-    format!(
-        "const PRESCALE_LUMA = array<f32, 64>({});\nconst PRESCALE_CHROMA = array<f32, 8>({});\n",
-        list(&crate::tables::PRESCALE_LUMA_V1),
-        list(&crate::tables::PRESCALE_CHROMA_V1)
-    )
+    let mut source = String::new();
+    for (name, v) in [
+        ("PRESCALE_LUMA", &crate::tables::PRESCALE_LUMA_V1[..]),
+        ("PRESCALE_CHROMA", &crate::tables::PRESCALE_CHROMA_V1[..]),
+        ("H4_1", &H4_1[..]),
+        ("H4_2", &H4_2[..]),
+    ] {
+        source += &format!("const {name} = array<f32, {}>({});\n", v.len(), list(v));
+    }
+    for (name, v) in [
+        ("H4_0", H4_0),
+        ("H2_1", H2_1),
+        ("H2_3", H2_3),
+        ("H2_5", H2_5),
+        ("H2_7", H2_7),
+        ("C4_0", C4_0),
+        ("C4_1", C4_1),
+        ("C4_3", C4_3),
+        ("E8_0", E8_0),
+        ("E8_4", E8_4),
+        ("E8_12", E8_12),
+        ("E8_20", E8_20),
+        ("E8_28", E8_28),
+        ("EIGHTH_ROUND", EIGHTH_ROUND),
+    ] {
+        source += &format!("const {name}: f32 = {};\n", f32_constant(v));
+    }
+    source
 }
 
 impl Pipelines {
@@ -178,13 +207,17 @@ pub struct DecodeFootprint {
     /// The constants, one uniform block per deblocking step. Uploaded;
     /// starts at a multiple of `min_uniform_buffer_offset_alignment`.
     pub params: BufferRequest,
-    /// The coefficients, two per word: 2 bytes per coded sample, 1.5
-    /// samples per pixel. Uploaded; dead after the transform pass.
+    /// The coefficients, two per word: at the full scale 2 bytes per coded
+    /// sample, 1.5 samples per pixel; at the reduced scales only the
+    /// coefficients their transforms read
+    /// ([`Coefficients::per_macroblock`]). Uploaded; dead after the
+    /// transform pass.
     pub coefs: BufferRequest,
     /// One bit per macroblock: decoded, then a word of 0 the shader
     /// needs. Uploaded.
     pub decoded: BufferRequest,
-    /// The side codes. Uploaded.
+    /// The side codes. Uploaded; a single word, unused, at the scales
+    /// that are not deblocked.
     pub side: BufferRequest,
     /// The output luma plane ([`luma_bytes`]), cleared (hence `COPY_DST`)
     /// and written.
@@ -215,15 +248,24 @@ impl DecodeFootprint {
     }
 }
 
-/// What transforming a full-scale picture with header `header` needs from
-/// the device; `limits` gives the uniform offset alignment, which spaces
-/// the steps' parameter blocks. Known from the header alone
+/// What transforming a picture with header `header` decoded at `scale`
+/// needs from the device; `limits` gives the uniform offset alignment,
+/// which spaces the steps' parameter blocks. Known from the header alone
 /// ([`crate::header::parse_header`]), before the picture is decoded.
-pub fn decode_footprint(header: &FrameHeader, limits: &wgpu::Limits) -> DecodeFootprint {
+pub fn decode_footprint(
+    header: &FrameHeader,
+    scale: Scale,
+    limits: &wgpu::Limits,
+) -> DecodeFootprint {
     use wgpu::BufferUsages as U;
-    let shape = FrameShape::new(header, Scale::Full);
+    let shape = FrameShape::new(header, scale);
     let mbs = (header.mbs_x() * header.mbs_y()) as u64;
-    let n = Coefficients::per_macroblock(header.mode, Scale::Full) as u64;
+    let n = Coefficients::per_macroblock(header.mode, scale) as u64;
+    let side_bytes = if has_deblocking(header.mode, scale) {
+        header.side_bytes() as u64
+    } else {
+        0
+    };
     let upload = U::STORAGE | U::COPY_DST;
     let request = |label, bytes: u64, usage| BufferRequest {
         label,
@@ -243,7 +285,7 @@ pub fn decode_footprint(header: &FrameHeader, limits: &wgpu::Limits) -> DecodeFo
             (mbs.div_ceil(32) + 1) * 4,
             upload,
         ),
-        side: request("braw side codes", mbs * header.side_bytes() as u64, upload),
+        side: request("braw side codes", mbs * side_bytes, upload),
         luma: request("braw luma", luma_bytes(&shape), upload),
         chroma0: request("braw chroma 0", chroma_bytes(&shape), upload),
         chroma1: request("braw chroma 1", chroma_bytes(&shape), upload),
@@ -275,8 +317,9 @@ pub struct DecodeBuffers<'a> {
     pub chroma1: wgpu::BufferBinding<'a>,
 }
 
-/// The parameter blocks of a picture, one per deblocking step.
-fn params_blocks(h: &FrameHeader, stride: u64) -> Result<Vec<u8>, GpuError> {
+/// The parameter blocks of a picture decoded at `scale` (after
+/// [`Scale::effective`]), one per deblocking step.
+fn params_blocks(h: &FrameHeader, scale: Scale, stride: u64) -> Result<Vec<u8>, GpuError> {
     if h.tile_cols as usize > MAX_TILE_COLS {
         return Err(Error::InvalidArgument("too many tile columns for the GPU transform").into());
     }
@@ -286,26 +329,54 @@ fn params_blocks(h: &FrameHeader, stride: u64) -> Result<Vec<u8>, GpuError> {
         Mode::FourColor => 2,
         Mode::Large => 3,
     };
-    let shape = FrameShape::new(h, Scale::Full);
+    let shape = FrameShape::new(h, scale);
     let weights = if h.side_codes {
         h.deblock_weights
     } else {
         crate::deblock::FIXED_WEIGHTS
     };
-    let scales = Scales::for_mode(h.mode);
+    // The transform scales: the full transform's, or the reduced
+    // transform's of the banded, four-colour and large layouts (the
+    // classic layout's reduced transforms have theirs built in).
+    let scales = match (scale, h.mode) {
+        (Scale::Full, _) | (_, Mode::Classic) => Scales::for_mode(h.mode),
+        _ => {
+            let r = Reduced::new(h.mode, scale);
+            let pad = |v: &[f32]| {
+                let mut o = [0f32; 12];
+                o[..v.len()].copy_from_slice(v);
+                o
+            };
+            let mut chroma_v = [0f32; 6];
+            chroma_v[..r.sd.len()].copy_from_slice(&r.sd);
+            Scales {
+                luma_h: pad(&r.sa),
+                luma_v: pad(&r.sb),
+                chroma_h: pad(&r.sc),
+                chroma_v,
+            }
+        }
+    };
+    let index = match scale {
+        Scale::Full => 0,
+        Scale::Half => 1,
+        Scale::Quarter => 2,
+        Scale::Eighth => 3,
+    };
+    let g = mb_geometry(h.mode, scale);
     let mut words = vec![
         mode,
         h.mbs_x(),
         h.mbs_y(),
-        Coefficients::per_macroblock(h.mode, Scale::Full) as u32,
+        Coefficients::per_macroblock(h.mode, scale) as u32,
         shape.sizes.luma.0 as u32,
         shape.sizes.chroma.0 as u32,
         u32::from(h.tile_cols),
         u32::from(h.tile_rows),
         h.tile_height / h.mb_height(),
         0,
-        if h.mode == Mode::Classic { 3 } else { 4 },
-        0,
+        blocks_per_mb(h.mode, scale) as u32,
+        index,
     ];
     words.extend(
         weights
@@ -326,6 +397,7 @@ fn params_blocks(h: &FrameHeader, stride: u64) -> Result<Vec<u8>, GpuError> {
     words.extend(f(&scales.chroma_h));
     words.extend(f(&scales.chroma_v));
     words.extend([0, 0]);
+    words.extend([g.luma.0, g.luma.1, g.chroma.0, g.chroma.1].map(|v| v as u32));
     debug_assert_eq!(words.len(), PARAMS_WORDS);
     let mut blocks = vec![0u8; STEPS * stride as usize];
     for step in 0..STEPS {
@@ -338,6 +410,19 @@ fn params_blocks(h: &FrameHeader, stride: u64) -> Result<Vec<u8>, GpuError> {
     Ok(blocks)
 }
 
+/// Invocations of the transform pass per macroblock: one per luma block
+/// and one per chroma block, except that the classic layout transforms
+/// both chroma planes in one at the full and half scales, and both luma
+/// blocks, a sample each, in one at the eighth scale (each invocation
+/// writes whole words of two samples).
+fn blocks_per_mb(mode: Mode, scale: Scale) -> u64 {
+    match (mode, scale) {
+        (Mode::Classic, Scale::Quarter) => 4,
+        (Mode::Classic, _) => 3,
+        _ => 4,
+    }
+}
+
 /// Workgroup counts covering `n` invocations within the per-dimension
 /// limit.
 fn groups(n: u64, max_per_dimension: u32) -> (u32, u32) {
@@ -347,13 +432,15 @@ fn groups(n: u64, max_per_dimension: u32) -> (u32, u32) {
 }
 
 impl GpuPipelines {
-    /// Record the inverse transforms of the coefficient stage `c` and, when
-    /// `options` ask for it (the default), its deblocking into `encoder`,
-    /// reading and writing only `buffers` (see [`decode_footprint`]).
-    /// Nothing is submitted; the planes in `buffers` hold the frame's
-    /// coded planes, bit for bit the host's [`crate::decoder::transform_with`],
-    /// once the submission completes. The output planes are cleared first,
-    /// so macroblocks that were not decoded hold zeros.
+    /// Record the inverse transforms of the coefficient stage `c`, at the
+    /// scale it was decoded for ([`Coefficients::scale`]), and, when
+    /// `options` ask for it (the default) and the scale is deblocked, its
+    /// deblocking into `encoder`, reading and writing only `buffers` (see
+    /// [`decode_footprint`] at the same scale). Nothing is submitted; the
+    /// planes in `buffers` hold the frame's coded planes, bit for bit the
+    /// host's [`crate::decoder::transform_with`], once the submission
+    /// completes. The output planes are cleared first, so macroblocks that
+    /// were not decoded hold zeros.
     ///
     /// The coefficients, flags, side codes and parameters are uploaded by
     /// copies recorded into `encoder`, so frames recorded one after another
@@ -391,22 +478,21 @@ impl GpuPipelines {
         upload: &mut Uploader<'_>,
     ) -> Result<(), GpuError> {
         let h = &c.header;
+        let scale = c.scale.effective(h.mode);
         let limits = device.limits();
-        let footprint = decode_footprint(h, &limits);
+        let footprint = decode_footprint(h, scale, &limits);
         let mbs = (h.mbs_x() * h.mbs_y()) as usize;
-        if c.scale != Scale::Full {
-            return Err(
-                Error::InvalidArgument("the GPU transforms full-scale coefficients only").into(),
-            );
-        }
-        if c.blocks.len() != mbs * Coefficients::per_macroblock(h.mode, Scale::Full)
+        let deblocked = has_deblocking(h.mode, scale);
+        let side_bytes = if deblocked { h.side_bytes() } else { 0 };
+        if c.scale != scale
+            || c.blocks.len() != mbs * Coefficients::per_macroblock(h.mode, scale)
             || c.decoded.len() != mbs
-            || c.side.len() != mbs * h.side_bytes()
+            || c.side.len() != mbs * side_bytes
         {
             return Err(Error::InvalidArgument("coefficients do not match their header").into());
         }
         let stride = params_stride(&limits);
-        let blocks = params_blocks(h, stride)?;
+        let blocks = params_blocks(h, scale, stride)?;
         check_limits(device, &footprint.requests()[1..])?;
         let b =
             |binding, request| bind(binding, request, limits.min_storage_buffer_offset_alignment);
@@ -456,35 +542,39 @@ impl GpuPipelines {
             ],
         });
         let max = limits.max_compute_workgroups_per_dimension;
-        let blocks_per_mb = if h.mode == Mode::Classic { 3 } else { 4 };
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("braw transform"),
             timestamp_writes: None,
         });
         pass.set_bind_group(0, &bind_group, &[0]);
         pass.set_pipeline(&p.transform);
-        let (x, y) = groups(mbs as u64 * blocks_per_mb, max);
+        let (x, y) = groups(mbs as u64 * blocks_per_mb(h.mode, scale), max);
         pass.dispatch_workgroups(x, y, 1);
         // The edges inside the tiles are filtered as part of decoding the
         // tiles, as on the host; the option defers only the tile
         // boundaries. wgpu orders dispatches that share read-write
-        // storage: each step sees the previous one's samples.
+        // storage: each step sees the previous one's samples. The reduced
+        // scales but the half scale of the large layout have no
+        // deblocking.
         pass.set_pipeline(&p.deblock);
         let (x, y) = groups(mbs as u64, max);
-        let steps = if options.deblock { STEPS } else { 2 };
-        {
-            for step in 0..steps {
-                pass.set_bind_group(0, &bind_group, &[(step as u64 * stride) as u32]);
-                pass.dispatch_workgroups(x, y, 1);
-            }
+        let steps = match (deblocked, options.deblock) {
+            (false, _) => 0,
+            (true, true) => STEPS,
+            (true, false) => 2,
+        };
+        for step in 0..steps {
+            pass.set_bind_group(0, &bind_group, &[(step as u64 * stride) as u32]);
+            pass.dispatch_workgroups(x, y, 1);
         }
         Ok(())
     }
 }
 
-/// Transforms and deblocks frames on one wgpu device, from the host's
-/// coefficient stage ([`crate::decoder::decode_coefficients`]): entropy
-/// decoding stays on the host, where a tile is one serial stream.
+/// Transforms and deblocks frames on one wgpu device, at any decode
+/// scale, from the host's coefficient stage
+/// ([`crate::decoder::decode_coefficients_scaled`]): entropy decoding
+/// stays on the host, where a tile is one serial stream.
 ///
 /// Holds scratch buffers reused across frames; use one per thread, all
 /// sharing one [`GpuPipelines`].
@@ -550,11 +640,28 @@ impl GpuDecoder {
         queue: &wgpu::Queue,
         sample: &[u8],
     ) -> Result<GpuFrame, GpuError> {
-        let c = crate::decoder::decode_coefficients(sample)?;
+        self.decode_scaled(device, queue, sample, Scale::Full)
+    }
+
+    /// Decode a frame sample at `scale`, like
+    /// [`crate::decoder::decode_frame_scaled`]: entropy decoding of the
+    /// coefficients that scale needs on the host
+    /// ([`crate::decoder::decode_coefficients_scaled`]), the reduced
+    /// transforms (and deblocking, at the scales that have it) on the GPU,
+    /// into new planes. The work is submitted to `queue`.
+    pub fn decode_scaled(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        sample: &[u8],
+        scale: Scale,
+    ) -> Result<GpuFrame, GpuError> {
+        let c = crate::decoder::decode_coefficients_scaled(sample, scale)?;
         self.decode_coefficients(device, queue, &c)
     }
 
-    /// Transform and deblock a coefficient stage into new planes.
+    /// Transform and deblock a coefficient stage, at its scale, into new
+    /// planes.
     pub fn decode_coefficients(
         &mut self,
         device: &wgpu::Device,
@@ -565,7 +672,8 @@ impl GpuDecoder {
     }
 
     /// [`GpuDecoder::decode_coefficients`] with explicit options: with
-    /// [`DecodeOptions::deblock`] off the deblocking passes are skipped.
+    /// [`DecodeOptions::deblock`] off the tile-boundary deblocking passes
+    /// are skipped.
     pub fn decode_coefficients_with(
         &mut self,
         device: &wgpu::Device,
@@ -574,7 +682,7 @@ impl GpuDecoder {
         options: &DecodeOptions,
     ) -> Result<GpuFrame, GpuError> {
         let h = &c.header;
-        let f = decode_footprint(h, &device.limits());
+        let f = decode_footprint(h, c.scale, &device.limits());
         check_limits(device, &f.requests()[1..])?;
         let plane = |r: BufferRequest| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -623,12 +731,12 @@ impl GpuDecoder {
         queue.submit([encoder.finish()]);
         Ok(GpuFrame {
             header: h.clone(),
-            shape: FrameShape::new(h, Scale::Full),
+            shape: FrameShape::new(h, c.scale),
             luma,
             chroma: [chroma0, chroma1],
             side: c.side.clone(),
             incomplete_tiles: c.incomplete_tiles.clone(),
-            deblocked: options.deblock,
+            deblocked: options.deblock || !has_deblocking(h.mode, c.scale),
         })
     }
 }

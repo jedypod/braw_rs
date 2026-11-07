@@ -395,8 +395,8 @@ fn luma_out_reduced(z: f32) -> u16 {
 }
 
 // Averaged 8-point basis: constant `a` is for horizontal frequency `a`.
-const H4_0: f32 = 0.35355338;
-const H4_1: [f32; 8] = [
+pub(crate) const H4_0: f32 = 0.35355338;
+pub(crate) const H4_1: [f32; 8] = [
     0.0,
     0.45306373,
     0.32664075,
@@ -406,7 +406,7 @@ const H4_1: [f32; 8] = [
     -0.13529903,
     -0.09011998,
 ];
-const H4_2: [f32; 8] = [
+pub(crate) const H4_2: [f32; 8] = [
     0.0,
     0.18766513,
     0.0,
@@ -465,10 +465,10 @@ pub fn luma8x8_to4x4_v1(coef: &[i16; 64], dst: &mut [u16], stride: usize) {
 }
 
 // Averaged-by-four 8-point basis (odd frequencies only).
-const H2_1: f32 = 0.32036445;
-const H2_3: f32 = 0.112497024;
-const H2_5: f32 = 0.07516811;
-const H2_7: f32 = 0.06372445;
+pub(crate) const H2_1: f32 = 0.32036445;
+pub(crate) const H2_3: f32 = 0.112497024;
+pub(crate) const H2_5: f32 = 0.07516811;
+pub(crate) const H2_7: f32 = 0.06372445;
 
 /// Luma 8x8 block of versions 1-2 to its 2x2 quarter-scale output.
 pub fn luma8x8_to2x2_v1(coef: &[i16; 64], dst: &mut [u16], stride: usize) {
@@ -499,6 +499,12 @@ pub fn luma8x8_to1x1_v1(dc: i16) -> u16 {
     z as i32 as u16
 }
 
+// Second pass of the quarter-scale chroma: the 4-point basis averaged
+// over pairs, frequencies 0, 1 and 3 (frequency 2 averages to zero).
+pub(crate) const C4_0: f32 = 0.5;
+pub(crate) const C4_1: f32 = 0.46193975;
+pub(crate) const C4_3: f32 = 0.19134171;
+
 /// Chroma 8x4 block of versions 1-2 (`coef[4a+b]`, one plane) to its 4x2
 /// quarter-scale output, values -2048..2047.
 pub fn chroma8x4_to4x2_v1(coef: &[i16; 32], dst: &mut [i16], stride: usize) {
@@ -515,21 +521,33 @@ pub fn chroma8x4_to4x2_v1(coef: &[i16; 32], dst: &mut [i16], stride: usize) {
         }
     }
     for (n, g) in h.iter().enumerate() {
-        let v0 = g[0] * 0.5;
-        let v1 = g[1] * 0.46193975;
+        let v0 = g[0] * C4_0;
+        let v1 = g[1] * C4_1;
         let s = v0 + v1;
         let d = v0 - v1;
-        let t = g[3] * 0.19134171;
+        let t = g[3] * C4_3;
         dst[n] = chroma_out(s - t, -2048, 2047);
         dst[stride + n] = chroma_out(t + d, -2048, 2047);
     }
 }
 
+/// The rounding bias of the eighth-scale chroma output, just under one
+/// half.
+pub(crate) const EIGHTH_ROUND: f32 = 0.49999997;
+
+// The eighth-scale chroma: weights of the coefficients at positions 0, 4,
+// 12, 20 and 28 of an 8x4 block.
+pub(crate) const E8_0: f32 = 0.17677669;
+pub(crate) const E8_4: f32 = 0.16018221;
+pub(crate) const E8_12: f32 = -0.16018222;
+pub(crate) const E8_20: f32 = 0.037584055;
+pub(crate) const E8_28: f32 = 0.031862225;
+
 /// Round half away from zero with a bias just under one half, truncate and
 /// clamp to -2048..2047 (the eighth-scale chroma output).
 #[inline]
 fn chroma_out_eighth(x: f32) -> i16 {
-    let t = (x + 0.49999997f32.copysign(x)).trunc();
+    let t = (x + EIGHTH_ROUND.copysign(x)).trunc();
     let t = if t < -2048.0 { -2048.0 } else { t.min(2047.0) };
     t as i32 as i16
 }
@@ -538,8 +556,8 @@ fn chroma_out_eighth(x: f32) -> i16 {
 /// eighth-scale samples `dst[0..2]`.
 pub fn chroma8x4_to1x2_v1(coef: &[i16; 32], dst: &mut [i16]) {
     let c = |i: usize| coef[i] as f32;
-    let f = (c(4) * 0.16018221 + c(20) * 0.037584055) + (c(12) * -0.16018222 - c(28) * 0.031862225);
-    let d = c(0) * 0.17677669;
+    let f = (c(4) * E8_4 + c(20) * E8_20) + (c(12) * E8_12 - c(28) * E8_28);
+    let d = c(0) * E8_0;
     dst[0] = chroma_out_eighth(d + f);
     dst[1] = chroma_out_eighth(d - f);
 }

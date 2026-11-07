@@ -463,7 +463,7 @@ fn record_into_regions_of_one_buffer() {
     let limits = device.limits();
     let align = u64::from(limits.min_storage_buffer_offset_alignment);
     let shape = FrameShape::new(&c.header, Scale::Full);
-    let dfp = decode_footprint(&c.header, &limits);
+    let dfp = decode_footprint(&c.header, Scale::Full, &limits);
     let vfp = develop_footprint(&shape, &params, crop, 64, &limits);
     let mut end = 0u64;
     let mut place = |bytes: u64| {
