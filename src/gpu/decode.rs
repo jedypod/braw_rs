@@ -223,7 +223,7 @@ pub fn decode_footprint(header: &FrameHeader, limits: &wgpu::Limits) -> DecodeFo
     use wgpu::BufferUsages as U;
     let shape = FrameShape::new(header, Scale::Full);
     let mbs = (header.mbs_x() * header.mbs_y()) as u64;
-    let n = Coefficients::per_macroblock(header.mode) as u64;
+    let n = Coefficients::per_macroblock(header.mode, Scale::Full) as u64;
     let upload = U::STORAGE | U::COPY_DST;
     let request = |label, bytes: u64, usage| BufferRequest {
         label,
@@ -297,7 +297,7 @@ fn params_blocks(h: &FrameHeader, stride: u64) -> Result<Vec<u8>, GpuError> {
         mode,
         h.mbs_x(),
         h.mbs_y(),
-        Coefficients::per_macroblock(h.mode) as u32,
+        Coefficients::per_macroblock(h.mode, Scale::Full) as u32,
         shape.sizes.luma.0 as u32,
         shape.sizes.chroma.0 as u32,
         u32::from(h.tile_cols),
@@ -394,7 +394,12 @@ impl GpuPipelines {
         let limits = device.limits();
         let footprint = decode_footprint(h, &limits);
         let mbs = (h.mbs_x() * h.mbs_y()) as usize;
-        if c.blocks.len() != mbs * Coefficients::per_macroblock(h.mode)
+        if c.scale != Scale::Full {
+            return Err(
+                Error::InvalidArgument("the GPU transforms full-scale coefficients only").into(),
+            );
+        }
+        if c.blocks.len() != mbs * Coefficients::per_macroblock(h.mode, Scale::Full)
             || c.decoded.len() != mbs
             || c.side.len() != mbs * h.side_bytes()
         {

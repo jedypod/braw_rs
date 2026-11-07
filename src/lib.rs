@@ -57,9 +57,9 @@ pub mod tile;
 pub use color::PipelineSettings;
 pub use container::{Clip, ClipMetadata, FrameMetadata, MetaValue};
 pub use decoder::{
-    Coefficients, DecodeOptions, Frame, PlaneSizes, decode_coefficients, decode_frame,
-    decode_frame_scaled, decode_frame_with, decode_picture, decode_picture_scaled,
-    decode_picture_with,
+    Coefficients, DecodeOptions, Frame, PlaneSizes, decode_coefficients,
+    decode_coefficients_scaled, decode_frame, decode_frame_scaled, decode_frame_with,
+    decode_picture, decode_picture_scaled, decode_picture_with,
 };
 pub use error::{Error, Result};
 pub use header::{FrameHeader, Mode};

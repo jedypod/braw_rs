@@ -52,6 +52,17 @@ impl Scale {
     }
 }
 
+/// Whether the luma of a picture of codec mode `mode` decoded at `scale`
+/// is deblocked: at the full scale, and at the half scale of the large
+/// layout. The other reduced scales have no deblocking filter.
+pub fn has_deblocking(mode: Mode, scale: Scale) -> bool {
+    match scale.effective(mode) {
+        Scale::Full => true,
+        Scale::Half => mode == Mode::Large,
+        _ => false,
+    }
+}
+
 /// Output sizes of one macroblock at a decode scale, in samples.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MbGeometry {
@@ -89,6 +100,16 @@ mod tests {
         assert_eq!(mb_geometry(Mode::Large, Scale::Full).chroma, (12, 6));
         assert_eq!(Scale::Eighth.effective(Mode::Banded), Scale::Quarter);
         assert_eq!(Scale::Eighth.effective(Mode::Large), Scale::Eighth);
+    }
+
+    #[test]
+    fn deblocking_stops_below_the_half_scale_of_the_large_layout() {
+        for mode in [Mode::Classic, Mode::Banded, Mode::FourColor, Mode::Large] {
+            assert!(has_deblocking(mode, Scale::Full));
+            assert_eq!(has_deblocking(mode, Scale::Half), mode == Mode::Large);
+            assert!(!has_deblocking(mode, Scale::Quarter));
+            assert!(!has_deblocking(mode, Scale::Eighth));
+        }
     }
 
     #[test]

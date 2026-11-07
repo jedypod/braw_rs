@@ -205,7 +205,7 @@ fn coefficients_transform_to_the_decoded_frame() {
         let (mbs_x, mbs_y) = (c.header.mbs_x() as usize, c.header.mbs_y() as usize);
         assert_eq!(
             c.blocks.len(),
-            mbs_x * mbs_y * Coefficients::per_macroblock(c.header.mode)
+            mbs_x * mbs_y * Coefficients::per_macroblock(c.header.mode, Scale::Full)
         );
         assert_eq!(c.decoded.len(), mbs_x * mbs_y);
         let once = braw_rs::decode_frame(&sample).unwrap();
@@ -220,5 +220,46 @@ fn coefficients_transform_to_the_decoded_frame() {
             transform_with(&c, &off).luma == raw.luma,
             "{name}: undeblocked luma"
         );
+    }
+}
+
+/// The coefficient stage of every reduced scale, transformed on the host,
+/// equals the one-shot decode at that scale on every frame, with and
+/// without deblocking, and holds the planned number of values.
+#[test]
+fn scaled_coefficients_transform_to_the_scaled_decode() {
+    use braw_rs::decoder::{DecodeOptions, decode_coefficients_scaled, transform_with};
+    use braw_rs::{Coefficients, Scale};
+    let Some(dir) = fixtures() else {
+        eprintln!("BRAW_FIXTURES not set; skipping");
+        return;
+    };
+    for name in names(&dir) {
+        let sample = std::fs::read(dir.join(format!("{name}.frame"))).unwrap();
+        for scale in [Scale::Half, Scale::Quarter, Scale::Eighth] {
+            let c = decode_coefficients_scaled(&sample, scale).unwrap();
+            let mode = c.header.mode;
+            assert_eq!(c.scale, scale.effective(mode), "{name} {scale:?}");
+            let mbs = (c.header.mbs_x() * c.header.mbs_y()) as usize;
+            assert_eq!(
+                c.blocks.len(),
+                mbs * Coefficients::per_macroblock(mode, scale),
+                "{name} {scale:?}"
+            );
+            assert_eq!(c.decoded.len(), mbs);
+            for deblock in [true, false] {
+                let options = DecodeOptions { deblock };
+                let once = braw_rs::decode_frame_with(&sample, scale, &options).unwrap();
+                let frame = transform_with(&c, &options);
+                let what = format!("{name} {scale:?} deblock {deblock}");
+                assert_eq!(frame.scale, once.scale, "{what}");
+                assert!(frame.luma == once.luma, "{what}: luma differs");
+                assert!(frame.chroma == once.chroma, "{what}: chroma differs");
+                assert_eq!(frame.side, once.side, "{what}");
+                assert_eq!(frame.deblocked, once.deblocked, "{what}");
+                assert_eq!(frame.incomplete_tiles, once.incomplete_tiles, "{what}");
+                assert_eq!(c.incomplete_tiles, once.incomplete_tiles, "{what}");
+            }
+        }
     }
 }

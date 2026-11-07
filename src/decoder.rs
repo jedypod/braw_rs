@@ -283,62 +283,88 @@ fn assemble(
     frame
 }
 
-/// The coefficient stage of a full-scale decode: every macroblock's
-/// dequantised coefficients, with the coefficient noise in place, before
-/// the inverse transform (`docs/format.md` sections 5-7). Made by
-/// [`decode_coefficients`]; [`transform`] turns it into the [`Frame`] that
-/// [`decode_frame`] returns.
+/// The coefficient stage of a decode: every macroblock's dequantised
+/// coefficients, with the coefficient noise in place, before the inverse
+/// transform (`docs/format.md` sections 5-8). Made by
+/// [`decode_coefficients`] (full scale) or [`decode_coefficients_scaled`];
+/// [`transform`] turns it into the [`Frame`] that [`decode_frame_scaled`]
+/// returns at the same scale.
+///
+/// A reduced scale decodes only the coefficients its shorter transforms
+/// use (see [`Coefficients::per_macroblock`]), so its stage is smaller.
 #[derive(Clone, Debug)]
 pub struct Coefficients {
     /// The parsed header.
     pub header: FrameHeader,
+    /// The scale the coefficients were decoded for (see
+    /// [`Scale::effective`]).
+    pub scale: Scale,
     /// [`Coefficients::per_macroblock`] values per macroblock, macroblocks
     /// row-major over the picture. Within a macroblock: the two luma
-    /// blocks, then the chroma: for the classic layout one 64-value block
-    /// holding both 8x4 chroma planes, otherwise one block per plane.
-    /// Blocks store the vertical frequency fastest (see [`crate::idct`]).
+    /// blocks, then the chroma: for the classic layout at the full and
+    /// half scales one 64-value block holding both 8x4 chroma planes,
+    /// otherwise one block per plane. Blocks store the vertical frequency
+    /// fastest (see [`crate::idct`]).
     pub blocks: Vec<i16>,
     /// Per macroblock, row-major, whether it was decoded. A tile whose
     /// streams end early stops after the macroblock that failed; the rest
     /// of its macroblocks hold zero coefficients and decode to zero
     /// samples rather than through the transform.
     pub decoded: Vec<bool>,
-    /// Deblocking side codes, as in [`Frame::side`].
+    /// Deblocking side codes, as in [`Frame::side`] (empty at the scales
+    /// that are not deblocked).
     pub side: Vec<u8>,
     /// Tiles whose streams ended early, as in [`Frame::incomplete_tiles`].
     pub incomplete_tiles: Vec<(u32, u32)>,
 }
 
 impl Coefficients {
-    /// Coefficient values per macroblock in a picture of codec mode
-    /// `mode`: 192 (two 8x8 luma blocks and 64 chroma values), or 432 in
-    /// the large layout (two 12x12 luma blocks and two 12x6 chroma blocks).
-    pub fn per_macroblock(mode: header::Mode) -> usize {
-        crate::tile::mb_coefficients(mode)
+    /// Coefficient values per macroblock in a picture of codec mode `mode`
+    /// decoded at `scale` (after [`Scale::effective`]). At the full scale
+    /// 192 (two 8x8 luma blocks and 64 chroma values), or 432 in the large
+    /// layout (two 12x12 luma blocks and two 12x6 chroma blocks); the
+    /// reduced scales keep the low-frequency part of each block, as
+    /// [`crate::tile::mb_coefficients`] lists.
+    pub fn per_macroblock(mode: header::Mode, scale: Scale) -> usize {
+        crate::tile::mb_coefficients(mode, scale)
     }
 }
 
-/// Decode one frame sample to its coefficient stage (full scale).
+/// Decode one frame sample to its coefficient stage at the full scale.
 pub fn decode_coefficients(sample: &[u8]) -> Result<Coefficients> {
-    decode_picture_coefficients(header::split_sample(sample)?.picture)
+    decode_coefficients_scaled(sample, Scale::Full)
 }
 
-/// Decode a coded picture to its coefficient stage (full scale): entropy
-/// decoding, dequantisation and the coefficient noise, without the
-/// inverse transform. The reduced scales transform straight from the
-/// coefficients and have no separate stage.
+/// Decode one frame sample to its coefficient stage at `scale`.
+pub fn decode_coefficients_scaled(sample: &[u8], scale: Scale) -> Result<Coefficients> {
+    decode_picture_coefficients_scaled(header::split_sample(sample)?.picture, scale)
+}
+
+/// Decode a coded picture to its coefficient stage at the full scale.
 pub fn decode_picture_coefficients(picture: &[u8]) -> Result<Coefficients> {
+    decode_picture_coefficients_scaled(picture, Scale::Full)
+}
+
+/// Decode a coded picture to its coefficient stage at `scale`: entropy
+/// decoding, dequantisation and the coefficient noise, without the
+/// inverse transform.
+pub fn decode_picture_coefficients_scaled(picture: &[u8], scale: Scale) -> Result<Coefficients> {
     let h = header::parse_header(picture)?;
+    let scale = scale.effective(h.mode);
     let picture = &picture[..h.atom_len.min(picture.len())];
     let quant = Quant::new(&h);
     let amps = amplitudes(&h);
-    let ctx = context(&h, &quant, &amps, picture, Scale::Full);
+    let ctx = context(&h, &quant, &amps, picture, scale);
     let tcs = run_tiles(&tiles(&h), |c, r| {
         crate::tile::tile_coefficients(&ctx, c, r)
     });
-    let n = Coefficients::per_macroblock(h.mode);
+    let n = Coefficients::per_macroblock(h.mode, scale);
     let (mbs_x, mbs_y) = (h.mbs_x() as usize, h.mbs_y() as usize);
-    let sb = h.side_bytes();
+    let sb = if has_deblocking(&h, scale) {
+        h.side_bytes()
+    } else {
+        0
+    };
     let mut blocks = vec![0i16; mbs_x * mbs_y * n];
     let mut decoded = vec![false; mbs_x * mbs_y];
     let mut side = vec![0xffu8; mbs_x * mbs_y * sb];
@@ -382,6 +408,7 @@ pub fn decode_picture_coefficients(picture: &[u8]) -> Result<Coefficients> {
     }
     Ok(Coefficients {
         header: h,
+        scale,
         blocks,
         decoded,
         side,
@@ -390,7 +417,7 @@ pub fn decode_picture_coefficients(picture: &[u8]) -> Result<Coefficients> {
 }
 
 /// Inverse-transform and deblock a coefficient stage: the [`Frame`]
-/// [`decode_frame`] returns for the same sample.
+/// [`decode_frame_scaled`] returns for the same sample and scale.
 pub fn transform(c: &Coefficients) -> Frame {
     transform_with(c, &DecodeOptions::default())
 }
@@ -401,10 +428,10 @@ pub fn transform_with(c: &Coefficients, options: &DecodeOptions) -> Frame {
     let h = &c.header;
     let quant = Quant::new(h);
     let amps = amplitudes(h);
-    let ctx = context(h, &quant, &amps, &[], Scale::Full);
-    let n = Coefficients::per_macroblock(h.mode);
+    let ctx = context(h, &quant, &amps, &[], c.scale);
+    let n = Coefficients::per_macroblock(h.mode, c.scale);
     let mbs_x = h.mbs_x() as usize;
-    let sb = h.side_bytes();
+    let sb = if c.side.is_empty() { 0 } else { h.side_bytes() };
     let col_mb = tile_col_mbs(h);
     let mb_rows = (h.tile_height / h.mb_height()) as usize;
     let outputs = run_tiles(&tiles(h), |col, row| {
@@ -431,7 +458,7 @@ pub fn transform_with(c: &Coefficients, options: &DecodeOptions) -> Frame {
         crate::tile::transform_tile(&ctx, &tc, &mut out);
         out
     });
-    assemble(h.clone(), Scale::Full, &outputs, options)
+    assemble(h.clone(), c.scale, &outputs, options)
 }
 
 /// The deblocking weights of a picture: from the header when it carries
@@ -447,7 +474,7 @@ fn deblock_weights(h: &FrameHeader) -> Weights {
 /// Whether the luma of a picture decoded at `scale` is deblocked: at the
 /// full scale, and at the half scale of the large layout.
 fn has_deblocking(h: &FrameHeader, scale: Scale) -> bool {
-    scale == Scale::Full || (h.mode == header::Mode::Large && scale == Scale::Half)
+    crate::scale::has_deblocking(h.mode, scale)
 }
 
 /// Filter the tile-boundary edges of a frame decoded with

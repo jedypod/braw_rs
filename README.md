@@ -31,7 +31,7 @@ Every state of the image is a value you can stop at:
 | Stage | Type | Produced by |
 | --- | --- | --- |
 | Frame sample | `Vec<u8>` | `Clip::read_frame`, `container::read_sample` |
-| Dequantised coefficients (full scale) | `Coefficients` | `decode_coefficients`, turned into a `Frame` by `decoder::transform` |
+| Dequantised coefficients | `Coefficients` | `decode_coefficients`, `decode_coefficients_scaled`, turned into a `Frame` by `decoder::transform` |
 | Coded planes before the tile-boundary deblocking | `Frame` | `decode_frame_with` with `DecodeOptions { deblock: false }` |
 | Coded planes | `Frame` | `decode_frame`, `decode_frame_scaled`, `decoder::deblock` |
 | Interpolated luma and colour differences | `Planes` | `reconstruct::interpolate` |

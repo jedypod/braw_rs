@@ -9,7 +9,7 @@ use crate::idct;
 use crate::noise::{self, Amplitudes, Rng};
 use crate::profile::{Clock, Stage};
 use crate::quant::{Quant, dequant};
-use crate::scale::{Scale, mb_geometry};
+use crate::scale::{Scale, has_deblocking, mb_geometry};
 use crate::tables::{self, NoiseSlot};
 
 /// DC predictor value marking a block that failed to decode.
@@ -290,39 +290,51 @@ fn tile_streams<'a>(ctx: &FrameContext<'a>, col: u32, row: u32) -> Vec<BitReader
         .collect()
 }
 
-/// Decode the tile at `(col, row)`.
+/// Decode the tile at `(col, row)`: its coefficients
+/// ([`tile_coefficients`]), then their transform ([`transform_tile`]).
 pub fn decode_tile(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileOutput {
-    let h = ctx.header;
     let mut out = TileOutput::new(ctx, col, row);
-    let g = mb_geometry(h.mode, ctx.scale);
-    let (mbw, mbh) = (out.width / g.luma.0, out.height / g.luma.1);
-    if ctx.scale != Scale::Full {
-        let mut streams = tile_streams(ctx, col, row);
-        let mut rng = Rng::for_tile(h.seed[0], h.seed[1], col, row);
-        match h.mode {
-            Mode::Classic => classic_scaled(ctx, &mut out, &mut streams[0], &mut rng, mbw, mbh),
-            _ => banded_scaled(ctx, &mut out, &mut streams, &mut rng, mbw, mbh),
-        }
-        return out;
-    }
     let coefficients = tile_coefficients(ctx, col, row);
     transform_tile(ctx, &coefficients, &mut out);
     out
 }
 
-/// Coefficient values of one macroblock at the full scale: two luma blocks
-/// and the chroma, `docs/format.md` sections 6-7. Classic: two 8x8 luma
-/// blocks and one 64-value block holding both 8x4 chroma planes; banded and
-/// four-colour: two 8x8 luma blocks and two 8x4 chroma blocks; large: two
-/// 12x12 luma blocks and two 12x6 chroma blocks.
-pub fn mb_coefficients(mode: Mode) -> usize {
-    match mode {
-        Mode::Large => 2 * 144 + 2 * 72,
-        _ => 192,
+/// Positions of a classic-layout 8x4 chroma block (`coef[4a+b]`) that the
+/// eighth scale keeps: the only ones its 1x2 transform reads.
+pub const EIGHTH_CHROMA: [usize; 5] = [0, 4, 12, 20, 28];
+
+/// Coefficient values of one macroblock at `scale` (after
+/// [`Scale::effective`]), `docs/format.md` sections 6-8: two luma blocks,
+/// then the chroma.
+///
+/// | Layout | Full | Half | Quarter | Eighth |
+/// | --- | --- | --- | --- | --- |
+/// | Classic | 2x64 + 64 | 2x64 + 64 | 2x64 + 2x32 | 2x1 + 2x5 |
+/// | Banded, four-colour | 2x64 + 2x32 | 2x16 + 2x8 | 2x4 + 2x2 | (quarter) |
+/// | Large | 2x144 + 2x72 | 2x64 + 2x32 | 2x16 + 2x8 | 2x4 + 2x2 |
+///
+/// The classic layout keeps whole 8x8 luma blocks down to the quarter
+/// scale and one 64-value block holding both 8x4 chroma planes at the full
+/// and half scales, one 32-value block per plane at the quarter scale; at
+/// the eighth scale only the luma DC and the [`EIGHTH_CHROMA`] positions of
+/// each chroma block, in that order. The other layouts keep the
+/// low-frequency `n` x `n` corner of each luma block and `n` x `n/2` of
+/// each chroma block, stored like the full blocks (`coef[m*a + b]`, the
+/// vertical frequency `b` fastest).
+pub fn mb_coefficients(mode: Mode, scale: Scale) -> usize {
+    match (mode, scale.effective(mode)) {
+        (Mode::Large, Scale::Full) => 2 * 144 + 2 * 72,
+        (_, Scale::Full) => 192,
+        (Mode::Classic, Scale::Eighth) => 2 + 2 * EIGHTH_CHROMA.len(),
+        (Mode::Classic, _) => 192,
+        (mode, scale) => {
+            let (n, ca, cb) = Reduced::sizes(mode, scale);
+            2 * n * n + 2 * ca * cb
+        }
     }
 }
 
-/// The dequantised coefficients of one tile at the full scale, noise
+/// The dequantised coefficients of one tile at a decode scale, noise
 /// included, before the inverse transform.
 pub struct TileCoefficients {
     /// Tile column.
@@ -335,7 +347,8 @@ pub struct TileCoefficients {
     pub mbh: usize,
     /// [`mb_coefficients`] values per macroblock, macroblocks row-major.
     pub blocks: Vec<i16>,
-    /// Side codes, row-major over the tile's macroblocks.
+    /// Side codes, row-major over the tile's macroblocks; empty at the
+    /// scales that are not deblocked ([`crate::scale::has_deblocking`]).
     pub side: Vec<u8>,
     /// Macroblocks decoded, in row-major order: all of them unless a
     /// stream ended early, in which case the rest hold zeros after the
@@ -347,14 +360,18 @@ pub struct TileCoefficients {
     pub complete: bool,
 }
 
-/// Entropy-decode and dequantise the tile at `(col, row)` of a full-scale
-/// decode, with its coefficient noise, without transforming it.
+/// Entropy-decode and dequantise the tile at `(col, row)` at the
+/// context's scale, with its coefficient noise, without transforming it.
 pub fn tile_coefficients(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileCoefficients {
     let h = ctx.header;
     let mbw = (h.tile_widths[col as usize] / h.mb_width()) as usize;
     let mbh = (h.tile_row_height(row) / h.mb_height()) as usize;
-    let n = mb_coefficients(h.mode);
-    let side_bytes = h.side_bytes();
+    let n = mb_coefficients(h.mode, ctx.scale);
+    let side_bytes = if has_deblocking(h.mode, ctx.scale) {
+        h.side_bytes()
+    } else {
+        0
+    };
     let mut tc = TileCoefficients {
         col,
         row,
@@ -367,6 +384,23 @@ pub fn tile_coefficients(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileCoef
     };
     let mut streams = tile_streams(ctx, col, row);
     let mut rng = Rng::for_tile(h.seed[0], h.seed[1], col, row);
+    match (h.mode, ctx.scale) {
+        (_, Scale::Full) => full_coefficients(ctx, &mut tc, &mut streams, &mut rng),
+        (Mode::Classic, _) => classic_scaled(ctx, &mut tc, &mut streams[0], &mut rng),
+        _ => banded_scaled(ctx, &mut tc, &mut streams, &mut rng),
+    }
+    tc
+}
+
+/// The coefficients of a tile at the full scale, into `tc`.
+fn full_coefficients(
+    ctx: &FrameContext<'_>,
+    tc: &mut TileCoefficients,
+    streams: &mut [BitReader<'_>],
+    rng: &mut Rng,
+) {
+    let h = ctx.header;
+    let n = mb_coefficients(h.mode, Scale::Full);
     let amps = ctx.amps;
     let q = ctx.quant;
     let (mut py, mut pc0, mut pc1) = (0i32, 0i32, 0i32);
@@ -453,17 +487,7 @@ pub fn tile_coefficients(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileCoef
                     } else {
                         (&q.chroma, scan_c, part_c, 31)
                     };
-                    decode_block_banded(
-                        b,
-                        qv,
-                        &mut streams,
-                        &mut cur,
-                        scan,
-                        part,
-                        maxpos,
-                        pred,
-                        four,
-                    )
+                    decode_block_banded(b, qv, streams, &mut cur, scan, part, maxpos, pred, four)
                 };
                 py = block(ba, true, py);
                 py = block(bb, true, py);
@@ -520,17 +544,7 @@ pub fn tile_coefficients(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileCoef
                             71,
                         )
                     };
-                    decode_block_banded(
-                        b,
-                        qv,
-                        &mut streams,
-                        &mut cur,
-                        scan,
-                        part,
-                        maxpos,
-                        pred,
-                        false,
-                    )
+                    decode_block_banded(b, qv, streams, &mut cur, scan, part, maxpos, pred, false)
                 };
                 py = block(ba, true, py);
                 py = block(bb, true, py);
@@ -551,15 +565,19 @@ pub fn tile_coefficients(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileCoef
         }
     }
     let _ = (py, pc0);
-    tc
 }
 
-/// Inverse-transform the decoded macroblocks of a tile's coefficients into
-/// `out` (sized for the tile, zeroed) and deblock the tile's interior.
+/// Inverse-transform the decoded macroblocks of a tile's coefficients,
+/// decoded at the context's scale, into `out` (sized for the tile,
+/// zeroed) and deblock the tile's interior when the scale is deblocked.
 pub fn transform_tile(ctx: &FrameContext<'_>, tc: &TileCoefficients, out: &mut TileOutput) {
+    if ctx.scale != Scale::Full {
+        transform_scaled(ctx, tc, out);
+        return;
+    }
     let h = ctx.header;
     let mut clock = Clock::start();
-    let n = mb_coefficients(h.mode);
+    let n = mb_coefficients(h.mode, Scale::Full);
     let (mbw, mbh) = (tc.mbw, tc.mbh);
     let width = out.width;
     let cs = out.chroma_width;
@@ -658,106 +676,98 @@ pub fn transform_tile(ctx: &FrameContext<'_>, tc: &TileCoefficients, out: &mut T
     clock.lap(Stage::TileDeblock);
 }
 
-/// Decode the macroblocks of a classic-mode tile at a reduced scale
-/// (`docs/format.md` section 8.4). The reduced scales are not deblocked.
+/// The coefficients of a classic-layout tile at a reduced scale
+/// (`docs/format.md` section 8.4), into `tc`, laid out as
+/// [`mb_coefficients`] says. The side codes are read and dropped: the
+/// reduced scales are not deblocked.
 fn classic_scaled(
     ctx: &FrameContext<'_>,
-    out: &mut TileOutput,
+    tc: &mut TileCoefficients,
     r: &mut BitReader<'_>,
     rng: &mut Rng,
-    mbw: usize,
-    mbh: usize,
 ) {
     let scale = ctx.scale;
     let amps = ctx.amps;
     let q = ctx.quant;
     let ql: &[i32; 64] = q.luma.as_slice().try_into().unwrap();
     let qc: &[i32; 32] = q.chroma.as_slice().try_into().unwrap();
-    let g = mb_geometry(Mode::Classic, scale);
-    let (lw, lh) = g.luma;
-    let (cw, ch) = g.chroma;
-    let width = out.width;
-    let cs = out.chroma_width;
     let eighth = scale == Scale::Eighth;
+    let n = mb_coefficients(Mode::Classic, scale);
     let (mut py, mut pc0, mut pc1) = (0i32, 0i32, 0i32);
-    'rows: for my in 0..mbh {
-        for mx in 0..mbw {
-            // The eighth scale draws no luma noise: six random words per
-            // macroblock instead of ten, the chroma noise being the last two.
-            let mut bytes = [0i8; 80];
-            let n = if eighth { 48 } else { 80 };
-            rng.shaped_bytes(&mut bytes[..n]);
-            let cbytes = if eighth {
-                &bytes[32..48]
-            } else {
-                &bytes[64..80]
-            };
-            let mut blocks = [[0i16; 64]; 2];
-            if !eighth {
-                blocks[0] =
-                    noise_block::<64>(&tables::NOISE_LUMA_V1, &bytes[0..32], amps, false, 5);
-                blocks[1] =
-                    noise_block::<64>(&tables::NOISE_LUMA_V1, &bytes[32..64], amps, false, 5);
-            }
-            let yo = (lh * my) * width + lw * mx;
-            for (i, b) in blocks.iter_mut().enumerate() {
-                py = decode_block_v1(b, ql, r, &tables::SCAN_LUMA_V1, py, false);
-                let dst = &mut out.luma[yo + i * (lw / 2)..];
-                match scale {
-                    Scale::Half => idct::luma8x8_to4x4_v1(b, dst, width),
-                    Scale::Quarter => idct::luma8x8_to2x2_v1(b, dst, width),
-                    _ => dst[0] = idct::luma8x8_to1x1_v1(b[0]),
-                }
-            }
-            let co = (ch * my) * cs + cw * mx;
-            let (c0, c1) = out.chroma.split_at_mut(1);
-            let (c0, c1) = (&mut c0[0][co..], &mut c1[0][co..]);
-            if scale == Scale::Half {
-                // chroma keeps its full resolution: same as the full scale
-                let mut bc = noise_block::<64>(&tables::NOISE_CHROMA_V1, cbytes, amps, true, 4);
-                pc0 = decode_block_v1(
-                    &mut bc,
-                    &q.chroma_paired,
-                    r,
-                    &tables::SCAN_CHROMA_V1,
-                    pc0,
-                    false,
-                );
-                pc1 = decode_block_v1(
-                    &mut bc,
-                    &q.chroma_paired,
-                    r,
-                    &tables::SCAN_CHROMA_V1,
-                    pc1,
-                    true,
-                );
-                idct::chroma8x4x2_v1(&bc, c0, c1, cs);
-            } else {
-                let scan: &[u8] = if eighth {
-                    &tables::SCAN_CHROMA_V1_EIGHTH
-                } else {
-                    &tables::SCAN_CHROMA_V1_SINGLE
-                };
-                let mut b0 =
-                    noise_block::<32>(&tables::NOISE_CHROMA0_V1_REDUCED, cbytes, amps, true, 4);
-                let mut b1 =
-                    noise_block::<32>(&tables::NOISE_CHROMA1_V1_REDUCED, cbytes, amps, true, 4);
-                pc0 = decode_block_scan(&mut b0, qc, r, scan, pc0);
-                pc1 = decode_block_scan(&mut b1, qc, r, scan, pc1);
-                if eighth {
-                    idct::chroma8x4_to1x2_v1(&b0, c0);
-                    idct::chroma8x4_to1x2_v1(&b1, c1);
-                } else {
-                    idct::chroma8x4_to4x2_v1(&b0, c0, cs);
-                    idct::chroma8x4_to4x2_v1(&b1, c1, cs);
-                }
-            }
-            if pc1 == FAILED {
-                out.complete = false;
-                break 'rows;
-            }
-            r.read(8); // side code, unused at the reduced scales
+    for (i, mb) in tc.blocks.chunks_exact_mut(n).enumerate() {
+        // The eighth scale draws no luma noise: six random words per
+        // macroblock instead of ten, the chroma noise being the last two.
+        let mut bytes = [0i8; 80];
+        let nb = if eighth { 48 } else { 80 };
+        rng.shaped_bytes(&mut bytes[..nb]);
+        let cbytes = if eighth {
+            &bytes[32..48]
+        } else {
+            &bytes[64..80]
+        };
+        let mut blocks = [[0i16; 64]; 2];
+        if !eighth {
+            blocks[0] = noise_block::<64>(&tables::NOISE_LUMA_V1, &bytes[0..32], amps, false, 5);
+            blocks[1] = noise_block::<64>(&tables::NOISE_LUMA_V1, &bytes[32..64], amps, false, 5);
         }
+        for (k, b) in blocks.iter_mut().enumerate() {
+            py = decode_block_v1(b, ql, r, &tables::SCAN_LUMA_V1, py, false);
+            if eighth {
+                // only the DC contributes to the 1x1 output
+                mb[k] = b[0];
+            } else {
+                mb[64 * k..64 * (k + 1)].copy_from_slice(b);
+            }
+        }
+        if scale == Scale::Half {
+            // chroma keeps its full resolution: same as the full scale
+            let mut bc = noise_block::<64>(&tables::NOISE_CHROMA_V1, cbytes, amps, true, 4);
+            pc0 = decode_block_v1(
+                &mut bc,
+                &q.chroma_paired,
+                r,
+                &tables::SCAN_CHROMA_V1,
+                pc0,
+                false,
+            );
+            pc1 = decode_block_v1(
+                &mut bc,
+                &q.chroma_paired,
+                r,
+                &tables::SCAN_CHROMA_V1,
+                pc1,
+                true,
+            );
+            mb[128..].copy_from_slice(&bc);
+        } else {
+            let scan: &[u8] = if eighth {
+                &tables::SCAN_CHROMA_V1_EIGHTH
+            } else {
+                &tables::SCAN_CHROMA_V1_SINGLE
+            };
+            let mut b0 =
+                noise_block::<32>(&tables::NOISE_CHROMA0_V1_REDUCED, cbytes, amps, true, 4);
+            let mut b1 =
+                noise_block::<32>(&tables::NOISE_CHROMA1_V1_REDUCED, cbytes, amps, true, 4);
+            pc0 = decode_block_scan(&mut b0, qc, r, scan, pc0);
+            pc1 = decode_block_scan(&mut b1, qc, r, scan, pc1);
+            if eighth {
+                let k = EIGHTH_CHROMA.len();
+                for (j, &p) in EIGHTH_CHROMA.iter().enumerate() {
+                    mb[2 + j] = b0[p];
+                    mb[2 + k + j] = b1[p];
+                }
+            } else {
+                mb[128..160].copy_from_slice(&b0);
+                mb[160..192].copy_from_slice(&b1);
+            }
+        }
+        if pc1 == FAILED {
+            tc.decoded = i + 1;
+            tc.complete = false;
+            break;
+        }
+        r.read(8); // side code, unused at the reduced scales
     }
     let _ = pc0;
 }
@@ -774,41 +784,53 @@ fn compact_steps(full: &[i32], w: usize, n: usize, m: usize) -> Vec<i32> {
     v
 }
 
-/// Block sizes and constants of one layout at one reduced scale.
-struct Reduced {
+/// Block sizes and constants of the banded, four-colour or large layout
+/// at one reduced scale.
+pub(crate) struct Reduced {
     /// Luma block side.
-    n: usize,
+    pub(crate) n: usize,
     /// Chroma block size along the long and short axis.
-    ca: usize,
-    cb: usize,
+    pub(crate) ca: usize,
+    pub(crate) cb: usize,
     /// Transform scales: luma first and second pass, chroma long and short axis.
-    sa: Vec<f32>,
-    sb: Vec<f32>,
-    sc: Vec<f32>,
-    sd: Vec<f32>,
+    pub(crate) sa: Vec<f32>,
+    pub(crate) sb: Vec<f32>,
+    pub(crate) sc: Vec<f32>,
+    pub(crate) sd: Vec<f32>,
 }
 
 impl Reduced {
-    fn new(mode: Mode, scale: Scale) -> Reduced {
-        // steps below the full transform; the four-colour layout starts one
-        // step further down the scale records
-        let level = match scale {
+    /// Steps below the full transform.
+    fn level(scale: Scale) -> usize {
+        match scale {
             Scale::Full => 0,
             Scale::Half => 1,
             Scale::Quarter => 2,
             Scale::Eighth => 3,
-        };
+        }
+    }
+
+    /// The luma block side and the chroma block sizes `(n, ca, cb)`.
+    fn sizes(mode: Mode, scale: Scale) -> (usize, usize, usize) {
+        let level = Self::level(scale);
+        if mode == Mode::Large {
+            [(12, 12, 6), (8, 8, 4), (4, 4, 2), (2, 2, 1)][level]
+        } else {
+            [(8, 8, 4), (4, 4, 2), (2, 2, 1), (1, 1, 1)][level]
+        }
+    }
+
+    pub(crate) fn new(mode: Mode, scale: Scale) -> Reduced {
+        // the four-colour layout starts one step further down the scale
+        // records
+        let level = Self::level(scale);
         let (rec, start) = match mode {
             Mode::Large => (2, 0),
             Mode::FourColor => (3, 1),
             _ => (1, 0),
         };
         let off = 48 * rec + 12 * (level + start);
-        let (n, ca, cb) = if mode == Mode::Large {
-            [(12, 12, 6), (8, 8, 4), (4, 4, 2), (2, 2, 1)][level]
-        } else {
-            [(8, 8, 4), (4, 4, 2), (2, 2, 1), (1, 1, 1)][level]
-        };
+        let (n, ca, cb) = Self::sizes(mode, scale);
         let take = |t: &[f32], k: usize| t[off..off + k].to_vec();
         Reduced {
             n,
@@ -822,23 +844,21 @@ impl Reduced {
     }
 }
 
-/// Decode the macroblocks of a banded, four-colour or large tile at a
-/// reduced scale (`docs/format.md` section 8.4): only the low-frequency
-/// corner of every block is decoded and transformed with a shorter kernel.
+/// The coefficients of a banded, four-colour or large tile at a reduced
+/// scale (`docs/format.md` section 8.4), into `tc`: only the
+/// low-frequency corner of every block is decoded, laid out as
+/// [`mb_coefficients`] says.
 fn banded_scaled(
     ctx: &FrameContext<'_>,
-    out: &mut TileOutput,
+    tc: &mut TileCoefficients,
     streams: &mut [BitReader<'_>],
     rng: &mut Rng,
-    mbw: usize,
-    mbh: usize,
 ) {
     let h = ctx.header;
     let mode = h.mode;
     let amps = ctx.amps;
     let large = mode == Mode::Large;
-    let r = Reduced::new(mode, ctx.scale);
-    let (n, ca, cb) = (r.n, r.ca, r.cb);
+    let (n, ca, cb) = Reduced::sizes(mode, ctx.scale);
     let (scan_y, scan_c): (&[u8], &[u8]) = match n {
         8 => (&tables::SCAN_LUMA_V3, &tables::SCAN_CHROMA_V3),
         4 => (&tables::SCAN_LUMA_R4, &tables::SCAN_CHROMA_R4X2),
@@ -874,77 +894,145 @@ fn banded_scaled(
         ),
     };
     let narrow = n == 2;
-    let g = mb_geometry(mode, ctx.scale);
-    let width = out.width;
-    let cs = out.chroma_width;
+    let (ny, nc) = (n * n, ca * cb);
+    let per = mb_coefficients(mode, ctx.scale);
+    let keep_side = !tc.side.is_empty();
     let mut py = 0i32;
     let mut pc = [0i32; 2];
     let mut cur = 0usize;
-    'rows: for my in 0..mbh {
-        for mx in 0..mbw {
-            let mut bytes = [0i8; 160];
-            rng.shaped_bytes(&mut bytes[..if narrow { 96 } else { 160 }]);
-            let yo = (g.luma.1 * my) * width + g.luma.0 * mx;
-            for (i, map) in noise_y.iter().enumerate() {
-                let src = if narrow {
-                    &bytes[..32]
-                } else {
-                    &bytes[64 * i..64 * i + 64]
-                };
-                let mut b = [0i16; 64];
-                noise::fill(&mut b[..n * n], map, src, amps, false, 5);
-                py = decode_block_banded(
-                    &mut b,
-                    &ql,
-                    streams,
-                    &mut cur,
-                    scan_y,
-                    part_y,
-                    n * n - 1,
-                    py,
-                    last_ends,
-                );
-                idct::luma_reduced(&b, n, &r.sa, &r.sb, &mut out.luma[yo + i * n..], width);
-            }
-            let co = (g.chroma.1 * my) * cs + g.chroma.0 * mx;
-            for (p, map) in noise_c.iter().enumerate() {
-                let src = if narrow {
-                    &bytes[64..80]
-                } else {
-                    &bytes[128..160]
-                };
-                let mut b = [0i16; 32];
-                noise::fill(&mut b[..ca * cb], map, src, amps, true, 4);
-                pc[p] = decode_block_banded(
-                    &mut b,
-                    &qc,
-                    streams,
-                    &mut cur,
-                    scan_c,
-                    part_c,
-                    ca * cb - 1,
-                    pc[p],
-                    last_ends,
-                );
-                idct::chroma_reduced(&b, ca, cb, &r.sc, &r.sd, &mut out.chroma[p][co..], cs);
-            }
-            if py == FAILED || pc[1] == FAILED {
-                out.complete = false;
-                break 'rows;
-            }
-            if large {
-                if h.side_codes {
-                    let v = streams[0].read(16);
-                    let i = (my * mbw + mx) * 2;
-                    out.side[i] = v as u8;
-                    out.side[i + 1] = (v >> 8) as u8;
-                }
+    for (i, mb) in tc.blocks.chunks_exact_mut(per).enumerate() {
+        let mut bytes = [0i8; 160];
+        rng.shaped_bytes(&mut bytes[..if narrow { 96 } else { 160 }]);
+        for (k, map) in noise_y.iter().enumerate() {
+            let src = if narrow {
+                &bytes[..32]
             } else {
-                streams[cur].read(8); // side code, unused at the reduced scales
+                &bytes[64 * k..64 * k + 64]
+            };
+            let mut b = [0i16; 64];
+            noise::fill(&mut b[..ny], map, src, amps, false, 5);
+            py = decode_block_banded(
+                &mut b,
+                &ql,
+                streams,
+                &mut cur,
+                scan_y,
+                part_y,
+                ny - 1,
+                py,
+                last_ends,
+            );
+            mb[k * ny..(k + 1) * ny].copy_from_slice(&b[..ny]);
+        }
+        for (p, map) in noise_c.iter().enumerate() {
+            let src = if narrow {
+                &bytes[64..80]
+            } else {
+                &bytes[128..160]
+            };
+            let mut b = [0i16; 32];
+            noise::fill(&mut b[..nc], map, src, amps, true, 4);
+            pc[p] = decode_block_banded(
+                &mut b,
+                &qc,
+                streams,
+                &mut cur,
+                scan_c,
+                part_c,
+                nc - 1,
+                pc[p],
+                last_ends,
+            );
+            let at = 2 * ny + p * nc;
+            mb[at..at + nc].copy_from_slice(&b[..nc]);
+        }
+        if py == FAILED || pc[1] == FAILED {
+            tc.decoded = i + 1;
+            tc.complete = false;
+            break;
+        }
+        if large {
+            if h.side_codes {
+                let v = streams[0].read(16);
+                // kept at the half scale, the only one deblocked
+                if keep_side {
+                    tc.side[2 * i] = v as u8;
+                    tc.side[2 * i + 1] = (v >> 8) as u8;
+                }
+            }
+        } else {
+            streams[cur].read(8); // side code, unused at the reduced scales
+        }
+    }
+}
+
+/// Inverse-transform the decoded macroblocks of a tile's reduced-scale
+/// coefficients into `out` (`docs/format.md` section 8.4), and deblock
+/// the tile's interior at the half scale of the large layout, the only
+/// reduced scale that keeps the filter.
+fn transform_scaled(ctx: &FrameContext<'_>, tc: &TileCoefficients, out: &mut TileOutput) {
+    let h = ctx.header;
+    let (mode, scale) = (h.mode, ctx.scale);
+    let mut clock = Clock::start();
+    let g = mb_geometry(mode, scale);
+    let (lw, lh) = g.luma;
+    let (cw, ch) = g.chroma;
+    let per = mb_coefficients(mode, scale);
+    let width = out.width;
+    let cs = out.chroma_width;
+    let reduced = (mode != Mode::Classic).then(|| Reduced::new(mode, scale));
+    for (i, mb) in tc.blocks.chunks_exact(per).take(tc.decoded).enumerate() {
+        let (my, mx) = (i / tc.mbw, i % tc.mbw);
+        let yo = (lh * my) * width + lw * mx;
+        let co = (ch * my) * cs + cw * mx;
+        if let Some(r) = &reduced {
+            let (n, ny, nc) = (r.n, r.n * r.n, r.ca * r.cb);
+            for k in 0..2 {
+                let dst = &mut out.luma[yo + k * n..];
+                idct::luma_reduced(&mb[k * ny..(k + 1) * ny], n, &r.sa, &r.sb, dst, width);
+            }
+            for p in 0..2 {
+                let at = 2 * ny + p * nc;
+                let dst = &mut out.chroma[p][co..];
+                idct::chroma_reduced(&mb[at..at + nc], r.ca, r.cb, &r.sc, &r.sd, dst, cs);
+            }
+            continue;
+        }
+        for k in 0..2 {
+            let dst = &mut out.luma[yo + k * (lw / 2)..];
+            let block = || mb[64 * k..64 * (k + 1)].try_into().unwrap();
+            match scale {
+                Scale::Half => idct::luma8x8_to4x4_v1(block(), dst, width),
+                Scale::Quarter => idct::luma8x8_to2x2_v1(block(), dst, width),
+                _ => dst[0] = idct::luma8x8_to1x1_v1(mb[k]),
+            }
+        }
+        let (c0, c1) = out.chroma.split_at_mut(1);
+        let (c0, c1) = (&mut c0[0][co..], &mut c1[0][co..]);
+        match scale {
+            Scale::Half => idct::chroma8x4x2_v1(mb[128..].try_into().unwrap(), c0, c1, cs),
+            Scale::Quarter => {
+                idct::chroma8x4_to4x2_v1(mb[128..160].try_into().unwrap(), c0, cs);
+                idct::chroma8x4_to4x2_v1(mb[160..192].try_into().unwrap(), c1, cs);
+            }
+            _ => {
+                let k = EIGHTH_CHROMA.len();
+                let mut b = [[0i16; 32]; 2];
+                for (j, &p) in EIGHTH_CHROMA.iter().enumerate() {
+                    b[0][p] = mb[2 + j];
+                    b[1][p] = mb[2 + k + j];
+                }
+                idct::chroma8x4_to1x2_v1(&b[0], c0);
+                idct::chroma8x4_to1x2_v1(&b[1], c1);
             }
         }
     }
-    if large && n == 8 {
+    clock.lap(Stage::Transform);
+    if !tc.side.is_empty() {
+        out.side.copy_from_slice(&tc.side);
+    }
+    out.complete = tc.complete;
+    if has_deblocking(mode, scale) {
         // the half scale of the large layout keeps the deblocking filter,
         // on its 16x8 macroblocks
         let mut plane = Plane {
@@ -953,9 +1041,34 @@ fn banded_scaled(
         };
         let side = SideCodes {
             data: &out.side,
-            mbs_x: mbw,
+            mbs_x: tc.mbw,
             bytes_per_mb: 2,
         };
-        deblock::tile_large(&mut plane, &side, &ctx.weights, 16, 0, 0, mbw, mbh);
+        deblock::tile_large(&mut plane, &side, &ctx.weights, lw, 0, 0, tc.mbw, tc.mbh);
+        clock.lap(Stage::TileDeblock);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reduced_macroblocks_hold_fewer_coefficients() {
+        let n = |mode, scale| mb_coefficients(mode, scale);
+        assert_eq!(n(Mode::Classic, Scale::Full), 192);
+        assert_eq!(n(Mode::Classic, Scale::Half), 192);
+        assert_eq!(n(Mode::Classic, Scale::Quarter), 192);
+        assert_eq!(n(Mode::Classic, Scale::Eighth), 12);
+        for mode in [Mode::Banded, Mode::FourColor] {
+            assert_eq!(n(mode, Scale::Full), 192);
+            assert_eq!(n(mode, Scale::Half), 48);
+            assert_eq!(n(mode, Scale::Quarter), 12);
+            assert_eq!(n(mode, Scale::Eighth), 12);
+        }
+        assert_eq!(n(Mode::Large, Scale::Full), 432);
+        assert_eq!(n(Mode::Large, Scale::Half), 192);
+        assert_eq!(n(Mode::Large, Scale::Quarter), 48);
+        assert_eq!(n(Mode::Large, Scale::Eighth), 12);
     }
 }
