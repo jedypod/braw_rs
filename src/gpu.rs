@@ -13,9 +13,13 @@
 //! rounded, and may differ from the host in the last few bits (see
 //! [`Stage::Encoded`]).
 //!
-//! Entropy decoding stays on the host: a tile is one serial stream of
-//! macroblocks whose DC prediction chains through the whole tile, so a
-//! frame offers only a hundred or two independent lanes of work.
+//! Frames are transformed and deblocked on the GPU at every decode scale
+//! ([`GpuDecoder`], [`GpuPipelines::record_decode`]), bit for bit the
+//! host's [`crate::decoder::decode_frame_scaled`]. Entropy decoding stays
+//! on the host ([`crate::decoder::decode_coefficients_scaled`]): a tile is
+//! one serial stream of macroblocks whose DC prediction chains through the
+//! whole tile, so a frame offers only a hundred or two independent lanes
+//! of work.
 //!
 //! # Working with your own GPU memory
 //!
@@ -24,9 +28,10 @@
 //! so shared freely) records into an encoder of yours with buffers of
 //! yours:
 //!
-//! 1. Plan: [`develop_footprint`] lists every buffer a frame needs as
-//!    [`BufferRequest`]s, from the plane sizes, which
-//!    [`crate::Frame::plane_sizes`] gives from the header before decoding.
+//! 1. Plan: [`decode_footprint`] and [`develop_footprint`] list every
+//!    buffer a frame needs at its scale as [`BufferRequest`]s, from the
+//!    header and the plane sizes, which [`crate::Frame::plane_sizes`]
+//!    gives from the header before decoding.
 //! 2. Allocate, or hand out regions of larger blocks: storage bindings
 //!    start at multiples of `min_storage_buffer_offset_alignment` and are
 //!    bound at exactly the requested size. All storage bindings are

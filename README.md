@@ -126,16 +126,22 @@ the application to use in place:
 let mut decoder = braw_rs::gpu::GpuDecoder::new(&device);
 let mut developer = braw_rs::gpu::GpuDeveloper::with_pipelines(decoder.pipelines().clone());
 let frame = decoder.decode(&device, &queue, &sample)?;      // GpuFrame: planes on the GPU
+// or decoder.decode_scaled(&device, &queue, &sample, braw_rs::Scale::Quarter)?
 let rgb = developer.develop(&device, &queue, &frame, &params, crop, Some(&pipeline),
                             braw_rs::gpu::Stage::Encoded)?;  // GpuRgb: three f32 planes
 let planes = rgb.download(&device, &queue)?;                 // RgbPlanes, when needed
 ```
 
-`develop_frame` takes a host `Frame` instead (any decode scale), and
+Every decode scale runs on the GPU: `decode_scaled` (or
+`decode_coefficients_scaled` and `record_decode`) transforms a reduced
+frame there, and `develop` reconstructs it at its scale, with the crop
+`ClipMetadata::crop_rect(mode, scale)` gives. `develop_frame` takes a
+host `Frame` instead (any decode scale), and
 `Stage` stops at camera RGB, white balance, gamut, XYZ or the soft
 clip. Underneath the convenience types, `decode_footprint` and
-`develop_footprint` list every buffer a frame needs (`BufferRequest`:
-size and usage, known from the header before decoding), and
+`develop_footprint` list every buffer a frame needs at its scale
+(`BufferRequest`: size and usage, known from the header before
+decoding), and
 `GpuPipelines::record_decode` and `record_develop` record into the
 application's encoder with the application's buffers, which may be
 regions of one arena; bindings that are too small, misaligned or lack a
@@ -148,14 +154,16 @@ symbols are interleaved over the streams block by block and the DC
 prediction chains through every macroblock of the tile, so a frame
 offers only 100 to 256 independent lanes of work, each 1000 to 2000
 macroblocks long. The host decodes the coefficients (with their noise)
-and the GPU starts from them.
+and the GPU starts from them; a reduced scale decodes only the
+coefficients its shorter transforms read, a quarter of the full set or
+less below the half scale.
 
 Parity with the host, checked on every fixture frame by `tests/gpu.rs`:
 
 | Stage | Parity |
 | --- | --- |
-| Transform and deblocking (`GpuFrame`) | bit-exact, with and without the boundary deblocking |
-| Camera RGB, at full and half scale, every chroma method | bit-exact |
+| Transform and deblocking (`GpuFrame`), every scale | bit-exact, with and without the boundary deblocking |
+| Camera RGB, every scale and chroma method | bit-exact |
 | White balance, gamut, XYZ, soft clip | bit-exact |
 | Encoded, linear transfer | bit-exact |
 | Encoded, curved transfers | within 1e-6 (largest measured 7.2e-7) |
@@ -171,8 +179,7 @@ the lattice interpolation included, with the weights and matrices
 derived in double precision; that is what makes the staged and one-pass
 colour results equal.
 
-Not on the GPU: entropy decoding, the transforms of the reduced scales
-(their frames are uploaded instead), and the anamorphic desqueeze.
+Not on the GPU: entropy decoding and the anamorphic desqueeze.
 
 Times on an RTX 3060 and a 32-thread desktop CPU (`examples/bench.rs
 --gpu`, fastest of 7 runs, on a machine shared with other work), in
@@ -186,6 +193,22 @@ reads the planes the GPU decode left on the device.
 | 12K four-colour | 129 | 50 + 28 | 114 + 39 + 59 | 20 | 35 | 221 |
 | 12K large | 698 | 277 + 140 | 835 + 203 + 535 | 114 | 230 | 1026 |
 | 17K large | 554 | 194 + 119 | 575 + 216 + 337 | 140 | 274 | 1059 |
+
+At the reduced scales (17K large frame and 12K four-colour frame; host
+coefficients + GPU transform, against the host decode, in ms):
+
+| Frame | Scale | Host decode | GPU decode |
+| --- | --- | --- | --- |
+| 17K large | half (2/3) | 236 | 41 + 50 |
+| 17K large | quarter (1/3) | 40 | 22 + 28 |
+| 17K large | eighth (1/6) | 17 | 11 + 11 |
+| 12K four-colour | half | 24 | 14 + 24 |
+| 12K four-colour | quarter | 9 | 7 + 9 |
+
+The half scale of the large layout, which keeps the deblocking filter,
+is where the GPU saves most. Below it the host's reduced transforms are
+cheap and the host decode is as fast or faster; the GPU route then
+serves to keep the planes on the device for the reconstruction.
 
 Reading the planes back is the slowest step, which is why the API
 keeps them on the GPU. The coefficient upload is two bytes per coded

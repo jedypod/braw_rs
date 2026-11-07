@@ -16,9 +16,9 @@
 //! clip. `--no-deblock` skips the in-loop deblocking filter.
 //! `--scale` decodes a reduced picture. Clips recorded through a 2x
 //! anamorphic lens are desqueezed vertically (`--no-desqueeze` keeps the
-//! coded aspect). `--gpu` (with the `gpu` feature) transforms full-scale
-//! frames and runs reconstruction and colour on the first GPU adapter; it
-//! does not desqueeze.
+//! coded aspect). `--gpu` (with the `gpu` feature) transforms the frame,
+//! at any scale, and runs reconstruction and colour on the first GPU
+//! adapter; it does not desqueeze.
 
 use std::io::Write;
 
@@ -275,8 +275,8 @@ mod gpu_path {
 mod gpu_path {
     use braw_rs::gpu::{GpuDecoder, GpuDeveloper, Stage};
 
-    /// The image on the first GPU adapter: transformed there at the full
-    /// scale, uploaded from the host decode otherwise.
+    /// The image on the first GPU adapter, transformed there at the scale
+    /// of `frame`.
     pub fn develop(
         sample: &[u8],
         frame: &braw_rs::Frame,
@@ -316,12 +316,12 @@ mod gpu_path {
         let mut decoder = GpuDecoder::new(&device);
         let mut developer = GpuDeveloper::with_pipelines(decoder.pipelines().clone());
         let t = std::time::Instant::now();
-        let rgb = if frame.scale == braw_rs::Scale::Full {
-            let c = braw_rs::decoder::decode_coefficients(sample).expect("decode");
-            let gpu_frame = decoder
-                .decode_coefficients_with(&device, &queue, &c, options)
-                .expect("GPU transform");
-            developer.develop(
+        let c = braw_rs::decoder::decode_coefficients_scaled(sample, frame.scale).expect("decode");
+        let gpu_frame = decoder
+            .decode_coefficients_with(&device, &queue, &c, options)
+            .expect("GPU transform");
+        let rgb = developer
+            .develop(
                 &device,
                 &queue,
                 &gpu_frame,
@@ -330,13 +330,10 @@ mod gpu_path {
                 Some(&pipeline),
                 stage,
             )
-        } else {
-            developer.develop_frame(&device, &queue, frame, params, rect, Some(&pipeline), stage)
-        }
-        .unwrap_or_else(|e| {
-            eprintln!("cannot process this frame on the GPU: {e}");
-            std::process::exit(1);
-        });
+            .unwrap_or_else(|e| {
+                eprintln!("cannot process this frame on the GPU: {e}");
+                std::process::exit(1);
+            });
         let planes = rgb.download(&device, &queue).expect("download");
         eprintln!("GPU decode and develop with download in {:?}", t.elapsed());
         let n = planes.width * planes.height;
