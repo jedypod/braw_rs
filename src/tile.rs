@@ -341,6 +341,10 @@ pub struct TileCoefficients {
     /// stream ended early, in which case the rest hold zeros after the
     /// transform.
     pub decoded: usize,
+    /// False when a stream ended early, even in the last macroblock,
+    /// which then counts as decoded with the coefficients read before the
+    /// end.
+    pub complete: bool,
 }
 
 /// Entropy-decode and dequantise the tile at `(col, row)` of a full-scale
@@ -359,6 +363,7 @@ pub fn tile_coefficients(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileCoef
         blocks: vec![0i16; mbw * mbh * n],
         side: vec![if h.side_codes { 0xff } else { 0 }; mbw * mbh * side_bytes],
         decoded: mbw * mbh,
+        complete: true,
     };
     let mut streams = tile_streams(ctx, col, row);
     let mut rng = Rng::for_tile(h.seed[0], h.seed[1], col, row);
@@ -393,6 +398,7 @@ pub fn tile_coefficients(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileCoef
                 pc1 = decode_block_v1(bc, qc, r, &tables::SCAN_CHROMA_V1, pc1, true);
                 if pc1 == FAILED {
                     tc.decoded = i + 1;
+                    tc.complete = false;
                     break;
                 }
                 tc.side[i] = r.read(8) as u8;
@@ -465,6 +471,7 @@ pub fn tile_coefficients(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileCoef
                 pc1 = block(c1b, false, pc1);
                 if py == FAILED || pc1 == FAILED {
                     tc.decoded = i + 1;
+                    tc.complete = false;
                     break;
                 }
                 tc.side[i] = streams[cur].read(8) as u8;
@@ -531,6 +538,7 @@ pub fn tile_coefficients(ctx: &FrameContext<'_>, col: u32, row: u32) -> TileCoef
                 pc1 = block(c1b, false, pc1);
                 if pc1 == FAILED {
                     tc.decoded = i + 1;
+                    tc.complete = false;
                     break;
                 }
                 if h.side_codes {
@@ -632,7 +640,7 @@ pub fn transform_tile(ctx: &FrameContext<'_>, tc: &TileCoefficients, out: &mut T
     }
     clock.lap(Stage::Transform);
     out.side.copy_from_slice(&tc.side);
-    out.complete = tc.decoded == mbw * mbh;
+    out.complete = tc.complete;
     let side = SideCodes {
         data: &out.side,
         mbs_x: mbw,

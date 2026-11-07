@@ -355,7 +355,7 @@ pub fn decode_picture_coefficients(picture: &[u8]) -> Result<Coefficients> {
                 *flag = s + k < t.decoded;
             }
         }
-        if t.decoded < t.mbw * t.mbh {
+        if !t.complete {
             incomplete.push((t.col, t.row));
         }
     }
@@ -419,6 +419,7 @@ pub fn transform_with(c: &Coefficients, options: &DecodeOptions) -> Frame {
             blocks: Vec::with_capacity(mbw * mbh * n),
             side: Vec::with_capacity(mbw * mbh * sb),
             decoded: 0,
+            complete: !c.incomplete_tiles.contains(&(col, row)),
         };
         for my in 0..mbh {
             let d = (mby0 + my) * mbs_x + mbx0;
