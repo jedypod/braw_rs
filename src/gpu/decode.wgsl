@@ -755,6 +755,18 @@ fn banded_reduced(base: u32, block: u32, mx: u32, my: u32) {
     let g = params.mb;
     let n = g.x / 2u;
     let ny = n * n;
+    if n == 8u {
+        // The 8-point reduced transform (the half scale of the large
+        // layout) is the banded layout's full transform, with the reduced
+        // scales in the parameter block; its fixed loops run much faster
+        // than the general form below.
+        if block < 2u {
+            luma8_v5(base + 64u * block, 16u * mx + 8u * block, 8u * my);
+        } else {
+            chroma8x4_v5(base + 128u + 32u * (block - 2u), block - 2u, 8u * mx, 4u * my);
+        }
+        return;
+    }
     if block < 2u {
         luma_reduced(base + ny * block, n, g.x * mx + n * block, g.y * my);
     } else {
