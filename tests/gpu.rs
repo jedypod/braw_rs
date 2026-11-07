@@ -43,6 +43,8 @@ struct Fixture {
     name: &'static str,
     sample: Vec<u8>,
     camera: Camera,
+    /// The clip's crop origin and size, in coded pixels.
+    crop: ([f32; 2], [f32; 2]),
 }
 
 fn load(dir: &std::path::Path) -> Vec<Fixture> {
@@ -52,6 +54,7 @@ fn load(dir: &std::path::Path) -> Vec<Fixture> {
             name: f.name,
             sample: f.read(dir).unwrap(),
             camera: f.camera(),
+            crop: (f.crop_origin, f.crop_size),
         })
         .collect()
 }
@@ -65,6 +68,19 @@ impl Fixture {
         self.camera
             .params(frame.header.mode, self.pipeline(frame).gains, gain)
             .expect("sensor")
+    }
+
+    /// The clip's crop at the scale of `frame`, as
+    /// `ClipMetadata::crop_rect` gives it.
+    fn crop_rect(&self, frame: &Frame) -> Rect {
+        let at = |v: f32| frame.scale.apply(frame.header.mode, v as u32) as usize;
+        let ([x, y], [w, h]) = self.crop;
+        Rect {
+            x: at(x),
+            y: at(y),
+            width: at(w),
+            height: at(h),
+        }
     }
 
     fn pipeline(&self, frame: &Frame) -> Pipeline {
@@ -657,4 +673,249 @@ fn record_into_regions_of_one_buffer() {
         matches!(result, Err(GpuError::TooLarge { .. })),
         "{result:?}"
     );
+}
+
+/// Differences between two decodes' planes: (luma, chroma) samples.
+fn plane_differences(a: &Frame, b: &Frame) -> (usize, usize) {
+    let luma = a.luma.iter().zip(&b.luma).filter(|(x, y)| x != y).count();
+    let chroma = (0..2)
+        .map(|p| {
+            a.chroma[p]
+                .iter()
+                .zip(&b.chroma[p])
+                .filter(|(x, y)| x != y)
+                .count()
+        })
+        .sum();
+    (luma, chroma)
+}
+
+/// The GPU decode of `c` (with `options`) against the host's decode of
+/// the same sample at the same scale; the failures, if any.
+fn check_decode(
+    decoder: &mut braw_rs::gpu::GpuDecoder,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    c: &braw_rs::Coefficients,
+    host: &Frame,
+    options: &braw_rs::DecodeOptions,
+) -> (Option<String>, braw_rs::gpu::GpuFrame) {
+    let frame = decoder
+        .decode_coefficients_with(device, queue, c, options)
+        .unwrap();
+    let gpu = frame.download(device, queue).unwrap();
+    assert_eq!(gpu.sizes(), host.sizes(), "{label}");
+    assert_eq!(gpu.scale, host.scale, "{label}");
+    let (luma, chroma) = plane_differences(&gpu, host);
+    eprintln!("{label}: luma diff {luma} chroma diff {chroma}");
+    let same = luma + chroma == 0
+        && gpu.side == host.side
+        && gpu.deblocked == host.deblocked
+        && gpu.incomplete_tiles == host.incomplete_tiles;
+    let failure = (!same).then(|| {
+        format!(
+            "{label}: luma {luma} chroma {chroma}, side {} deblocked {}/{} incomplete {:?}/{:?}",
+            gpu.side == host.side,
+            gpu.deblocked,
+            host.deblocked,
+            gpu.incomplete_tiles,
+            host.incomplete_tiles
+        )
+    });
+    (failure, frame)
+}
+
+/// Every reduced scale of every fixture frame, each scale its layout has:
+/// the GPU transforms (and the half-scale deblocking of the large layout,
+/// with and without the tile boundaries) equal the host's scaled decode,
+/// and the camera RGB developed from the GPU planes over the clip's crop
+/// at that scale equals the host's interpolation and conversion.
+#[test]
+fn scaled_decode_matches_the_host_on_every_fixture() {
+    use braw_rs::decoder::{DecodeOptions, decode_coefficients_scaled, decode_frame_with};
+    use braw_rs::gpu::GpuDecoder;
+    use braw_rs::reconstruct::convert_planar;
+    let Some(dir) = fixtures() else {
+        eprintln!("BRAW_FIXTURES not set; skipping");
+        return;
+    };
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut decoder = GpuDecoder::new(&device);
+    let mut dev = GpuDeveloper::with_pipelines(decoder.pipelines().clone());
+    let only = std::env::var("BRAW_ONLY").ok();
+    let mut failures = Vec::new();
+    let mut checked = 0;
+    for f in load(&dir) {
+        if only.as_deref().is_some_and(|o| !f.name.contains(o)) {
+            continue;
+        }
+        for scale in [Scale::Half, Scale::Quarter, Scale::Eighth] {
+            let c = decode_coefficients_scaled(&f.sample, scale).unwrap();
+            let mode = c.header.mode;
+            if c.scale != scale {
+                // the eighth scale of the banded layouts is their quarter
+                assert_eq!(c.scale, Scale::Quarter);
+                continue;
+            }
+            let deblocked = braw_rs::scale::has_deblocking(mode, scale);
+            let mut developed = None;
+            for deblock in [true, false] {
+                if !deblock && !deblocked {
+                    continue;
+                }
+                let options = DecodeOptions { deblock };
+                let host = decode_frame_with(&f.sample, scale, &options).unwrap();
+                let label = format!("{} {mode:?} {scale:?} deblock {deblock}", f.name);
+                let (failure, frame) =
+                    check_decode(&mut decoder, &device, &queue, &label, &c, &host, &options);
+                failures.extend(failure);
+                checked += 1;
+                if deblock {
+                    developed = Some((host, frame));
+                }
+            }
+            let (host, frame) = developed.expect("decoded with deblocking");
+            let params = f.params(&host);
+            let crop = f.crop_rect(&host);
+            let label = format!("{} {scale:?} {:?} camera RGB", f.name, params.method);
+            let gpu = dev.develop(&device, &queue, &frame, &params, crop, None, Stage::Camera);
+            let want = interpolate(&host, &params).and_then(|p| convert_planar(&p, &params, crop));
+            match (gpu, want) {
+                (Ok(gpu), Ok(want)) => {
+                    let gpu = gpu.download(&device, &queue).unwrap();
+                    assert_eq!((gpu.width, gpu.height), (crop.width, crop.height));
+                    let differ: usize = (0..3)
+                        .map(|p| {
+                            gpu.planes[p]
+                                .iter()
+                                .zip(&want.planes[p])
+                                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                                .count()
+                        })
+                        .sum();
+                    eprintln!("{label} {}x{}: {differ} differ", crop.width, crop.height);
+                    if differ != 0 {
+                        failures.push(format!("{label}: {differ} differ"));
+                    }
+                }
+                // a method that does not apply at this scale is refused by both
+                (Err(e), Err(_)) => eprintln!("{label}: refused by both: {e}"),
+                (gpu, want) => failures.push(format!(
+                    "{label}: GPU {:?} host {:?}",
+                    gpu.err(),
+                    want.err()
+                )),
+            }
+        }
+    }
+    assert!(checked > 0, "no frame checked");
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Samples cut short, so that tiles end early, decode at every reduced
+/// scale on the GPU as on the host: the same planes, with zeros after the
+/// macroblock that failed, and the same incomplete tiles. One frame per
+/// layout.
+#[test]
+fn cut_samples_decode_at_reduced_scales_as_on_the_host() {
+    use braw_rs::decoder::{DecodeOptions, decode_coefficients_scaled, decode_frame_with};
+    use braw_rs::gpu::GpuDecoder;
+    let Some(dir) = fixtures() else {
+        eprintln!("BRAW_FIXTURES not set; skipping");
+        return;
+    };
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut decoder = GpuDecoder::new(&device);
+    let fixtures = load(&dir);
+    let mut failures = Vec::new();
+    let mut modes = Vec::new();
+    for name in ["ump46k", "pyxis6k", "pyxis12k", "ursacine17k_c078"] {
+        let f = fixtures.iter().find(|f| f.name == name).unwrap();
+        let cut = &f.sample[..f.sample.len() * 3 / 5];
+        for scale in [Scale::Half, Scale::Quarter, Scale::Eighth] {
+            let c = decode_coefficients_scaled(cut, scale).unwrap();
+            modes.push(c.header.mode);
+            assert!(c.decoded.iter().any(|d| !d), "{name} {scale:?}");
+            for deblock in [true, false] {
+                let options = DecodeOptions { deblock };
+                let host = decode_frame_with(cut, scale, &options).unwrap();
+                assert!(
+                    !host.incomplete_tiles.is_empty(),
+                    "{name} {scale:?}: the cut left every tile complete"
+                );
+                let label = format!("{name} cut {scale:?} deblock {deblock}");
+                let (failure, _) =
+                    check_decode(&mut decoder, &device, &queue, &label, &c, &host, &options);
+                failures.extend(failure);
+            }
+        }
+    }
+    for mode in [
+        braw_rs::Mode::Classic,
+        braw_rs::Mode::Banded,
+        braw_rs::Mode::FourColor,
+        braw_rs::Mode::Large,
+    ] {
+        assert!(modes.contains(&mode), "no {mode:?} frame");
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The decode footprint at every scale sizes the coefficients, side codes
+/// and planes of that scale's decode, and the GPU refuses a coefficient
+/// stage that does not match its header.
+#[test]
+fn decode_footprints_follow_the_scale() {
+    use braw_rs::decoder::{DecodeOptions, decode_coefficients_scaled};
+    use braw_rs::gpu::{
+        FrameShape, GpuDecoder, GpuError, chroma_bytes, decode_footprint, luma_bytes,
+    };
+    let Some(dir) = fixtures() else {
+        eprintln!("BRAW_FIXTURES not set; skipping");
+        return;
+    };
+    let limits = wgpu::Limits::default();
+    let words = |bytes: usize| (bytes.max(4) as u64).next_multiple_of(4);
+    let fixtures = load(&dir);
+    let mut modes = Vec::new();
+    for f in &fixtures {
+        let mode = braw_rs::decode_frame_scaled(&f.sample, Scale::Eighth)
+            .unwrap()
+            .header
+            .mode;
+        if modes.contains(&mode) {
+            continue;
+        }
+        modes.push(mode);
+        let mut previous = u64::MAX;
+        for scale in [Scale::Full, Scale::Half, Scale::Quarter, Scale::Eighth] {
+            let c = decode_coefficients_scaled(&f.sample, scale).unwrap();
+            let fp = decode_footprint(&c.header, scale, &limits);
+            let shape = FrameShape::new(&c.header, scale);
+            let what = format!("{} {mode:?} {scale:?}", f.name);
+            assert_eq!(fp.coefs.bytes, words(2 * c.blocks.len()), "{what}");
+            assert_eq!(fp.side.bytes, words(c.side.len()), "{what}");
+            assert_eq!(fp.luma.bytes, luma_bytes(&shape), "{what}");
+            assert_eq!(fp.chroma0.bytes, chroma_bytes(&shape), "{what}");
+            assert!(fp.coefs.bytes <= previous, "{what}: more coefficients");
+            previous = fp.coefs.bytes;
+            if scale == Scale::Full {
+                assert_eq!(fp, decode_footprint(&c.header, Scale::Full, &limits));
+            }
+        }
+    }
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut decoder = GpuDecoder::new(&device);
+    let f = fixtures.iter().find(|f| f.name == "pyxis6k").unwrap();
+    let mut c = decode_coefficients_scaled(&f.sample, Scale::Half).unwrap();
+    c.scale = Scale::Quarter;
+    let result = decoder.decode_coefficients_with(&device, &queue, &c, &DecodeOptions::default());
+    assert!(matches!(result, Err(GpuError::Host(_))), "{result:?}");
 }
