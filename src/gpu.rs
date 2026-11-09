@@ -45,6 +45,11 @@
 //! The work runs in row bands of the crop; only the lattice interpolation
 //! keeps per-band scratch ([`develop_footprint`]'s `ys`), which
 //! [`default_band_rows`] sizes to the device's limits.
+//!
+//! Recording packs the host data it uploads (coefficients, planes) on the
+//! calling thread alone by default, so it may be called under any lock of
+//! yours; [`GpuPipelines::with_packing`] packs in parallel instead, on the
+//! rayon pool the call runs in (see [`Packing`] for when that is safe).
 
 use std::fmt;
 
@@ -157,16 +162,55 @@ impl From<Error> for GpuError {
 pub struct GpuPipelines {
     decode: decode::Pipelines,
     develop: develop::Pipelines,
+    packing: Packing,
 }
 
 impl GpuPipelines {
-    /// Compile the pipelines for `device`.
+    /// Compile the pipelines for `device`, packing uploads serially
+    /// ([`Packing::Serial`]).
     pub fn new(device: &wgpu::Device) -> Self {
         GpuPipelines {
             decode: decode::Pipelines::new(device),
             develop: develop::Pipelines::new(device),
+            packing: Packing::Serial,
         }
     }
+
+    /// These pipelines, packing the uploads of what they record by
+    /// `packing`. Cheap: the compiled pipelines are shared.
+    pub fn with_packing(mut self, packing: Packing) -> Self {
+        self.packing = packing;
+        self
+    }
+
+    /// How recordings with these pipelines pack their uploads.
+    pub fn packing(&self) -> Packing {
+        self.packing
+    }
+}
+
+/// How a recording packs the host data it uploads (coefficients, planes)
+/// into its staging buffer: what [`GpuPipelines::record_decode`],
+/// [`GpuPipelines::record_develop`] and the convenience types do on the
+/// calling thread besides recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Packing {
+    /// On the calling thread alone. The recording runs no rayon work, so
+    /// it may be called while holding any lock.
+    #[default]
+    Serial,
+    /// In parallel on the rayon pool the call runs in (the global pool
+    /// outside one), with the `parallel` feature; serially without it.
+    /// Faster for large frames: a 12K luma plane is 200 MB.
+    ///
+    /// A thread waiting in a rayon join runs other jobs of its pool
+    /// meanwhile, and so may a worker helping with the packing. If such a
+    /// job takes a lock the caller holds across the recording, it waits
+    /// forever: on the caller's own thread, or on a worker the caller
+    /// waits for. Record this way only where no job of that pool can take
+    /// such a lock, for instance from a pool of its own entered from a
+    /// plain thread.
+    Parallel,
 }
 
 /// One buffer a GPU operation needs, as its footprint lists it: allocate a
@@ -294,23 +338,24 @@ impl Part<'_> {
 
     /// Write the bytes to the start of `dst`, which holds at least
     /// [`Part::len`] bytes.
-    fn write(&self, dst: &mut [u8]) {
+    fn write(&self, dst: &mut [u8], packing: Packing) {
         match self {
             Part::Bytes(b) => dst[..b.len()].copy_from_slice(b),
-            Part::U16(v) => write_halves(dst, v, |x| x.to_le_bytes()),
-            Part::I16(v) => write_halves(dst, v, |x| x.to_le_bytes()),
+            Part::U16(v) => write_halves(dst, v, |x| x.to_le_bytes(), packing),
+            Part::I16(v) => write_halves(dst, v, |x| x.to_le_bytes(), packing),
         }
     }
 }
 
-/// 16-bit values into `dst` as little-endian bytes, in parallel with the
-/// `parallel` feature: a 12K luma plane is 200 MB. On little-endian
-/// machines each chunk is one block copy, which matters when `dst` is
-/// write-combined staging memory.
+/// 16-bit values into `dst` as little-endian bytes, in parallel with
+/// [`Packing::Parallel`] and the `parallel` feature: a 12K luma plane is
+/// 200 MB. On little-endian machines each chunk is one block copy, which
+/// matters when `dst` is write-combined staging memory.
 fn write_halves<T: Copy + Sync + bytemuck::Pod>(
     dst: &mut [u8],
     v: &[T],
     le: impl Fn(T) -> [u8; 2] + Sync,
+    packing: Packing,
 ) {
     const CHUNK: usize = 1 << 16;
     let copy = |(d, s): (&mut [u8], &[T])| {
@@ -324,13 +369,15 @@ fn write_halves<T: Copy + Sync + bytemuck::Pod>(
     };
     let dst = &mut dst[..2 * v.len()];
     #[cfg(feature = "parallel")]
-    {
+    if packing == Packing::Parallel {
         use rayon::prelude::*;
         dst.par_chunks_mut(2 * CHUNK)
             .zip(v.par_chunks(CHUNK))
             .for_each(copy);
+        return;
     }
     #[cfg(not(feature = "parallel"))]
+    let _ = packing;
     dst.chunks_mut(2 * CHUNK)
         .zip(v.chunks(CHUNK))
         .for_each(copy);
@@ -368,6 +415,7 @@ fn record_uploads(
     device: &wgpu::Device,
     encoder: &mut wgpu::CommandEncoder,
     uploads: &[Upload<'_>],
+    packing: Packing,
 ) {
     let total: u64 = uploads.iter().map(|u| u.size).sum();
     if total == 0 {
@@ -386,7 +434,7 @@ fn record_uploads(
         for upload in uploads {
             let mut pos = at;
             for part in upload.parts {
-                part.write(&mut view[pos..]);
+                part.write(&mut view[pos..], packing);
                 pos += part.len();
             }
             at += upload.size as usize;
@@ -422,6 +470,7 @@ impl Staging {
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         uploads: &[Upload<'_>],
+        packing: Packing,
     ) -> Result<(), GpuError> {
         let total: u64 = uploads.iter().map(|u| u.size).sum();
         if total == 0 {
@@ -459,7 +508,7 @@ impl Staging {
             for upload in uploads {
                 let mut pos = at;
                 for part in upload.parts {
-                    part.write(&mut view[pos..]);
+                    part.write(&mut view[pos..], packing);
                     pos += part.len();
                 }
                 view[pos..at + upload.size as usize].fill(0);

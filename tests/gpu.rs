@@ -919,3 +919,91 @@ fn decode_footprints_follow_the_scale() {
     let result = decoder.decode_coefficients_with(&device, &queue, &c, &DecodeOptions::default());
     assert!(matches!(result, Err(GpuError::Host(_))), "{result:?}");
 }
+
+/// Recording packs its uploads on the calling thread by default, with no
+/// rayon work: it completes while every thread of the global pool is busy
+/// waiting, where packing on the pool would wait with them. So a caller may
+/// record under a lock that a job of its pool takes. Parallel packing
+/// uploads the same bytes.
+#[cfg(feature = "parallel")]
+#[test]
+fn serial_packing_runs_no_rayon_work() {
+    use braw_rs::decoder::{DecodeOptions, decode_coefficients};
+    use braw_rs::gpu::{DecodeBuffers, GpuPipelines, Packing, decode_footprint};
+    use std::sync::{Arc, Barrier, mpsc};
+    use std::time::Duration;
+    let Some(dir) = fixtures() else {
+        eprintln!("BRAW_FIXTURES not set; skipping");
+        return;
+    };
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let fixtures = load(&dir);
+    let f = fixtures.iter().find(|f| f.name == "pocket6k").unwrap();
+    let c = decode_coefficients(&f.sample).unwrap();
+    let footprint = decode_footprint(&c.header, Scale::Full, &device.limits());
+    // The decoded planes of `c`, recorded with `pipelines`.
+    let decode = |pipelines: &GpuPipelines| -> Vec<u8> {
+        let buffers = footprint.requests().map(|r| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(r.label),
+                size: r.bytes.next_multiple_of(4),
+                usage: r.usage | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        });
+        let [params, coefs, decoded, side, luma, chroma0, chroma1] =
+            buffers.each_ref().map(|b| b.as_entire_buffer_binding());
+        let bindings = DecodeBuffers {
+            params,
+            coefs,
+            decoded,
+            side,
+            luma,
+            chroma0,
+            chroma1,
+        };
+        let mut encoder = device.create_command_encoder(&Default::default());
+        pipelines
+            .record_decode(
+                &device,
+                &mut encoder,
+                &c,
+                &DecodeOptions::default(),
+                &bindings,
+            )
+            .unwrap();
+        queue.submit([encoder.finish()]);
+        buffers[4..]
+            .iter()
+            .flat_map(|b| read_back(&device, &queue, b))
+            .collect()
+    };
+    let pipelines = GpuPipelines::new(&device);
+    assert_eq!(pipelines.packing(), Packing::Serial);
+    // Every global pool thread waits until the recording is over.
+    let threads = rayon::current_num_threads();
+    let started = Arc::new(Barrier::new(threads + 1));
+    let (release, released) = mpsc::channel::<()>();
+    let released = Arc::new(std::sync::Mutex::new(released));
+    for _ in 0..threads {
+        let (started, released) = (started.clone(), released.clone());
+        rayon::spawn(move || {
+            started.wait();
+            // Each blocker takes one release; a dropped sender frees all.
+            let _ = released.lock().unwrap().recv();
+        });
+    }
+    started.wait();
+    let serial = std::thread::scope(|scope| {
+        let (done, finished) = mpsc::channel();
+        let (decode, pipelines) = (&decode, &pipelines);
+        scope.spawn(move || done.send(decode(pipelines)).unwrap());
+        let serial = finished.recv_timeout(Duration::from_secs(60));
+        drop(release);
+        serial.expect("the recording waited for the busy rayon pool")
+    });
+    let parallel = decode(&pipelines.clone().with_packing(Packing::Parallel));
+    assert!(serial == parallel, "serial and parallel packing differ");
+}

@@ -444,7 +444,9 @@ impl GpuPipelines {
     ///
     /// The coefficients, flags, side codes and parameters are uploaded by
     /// copies recorded into `encoder`, so frames recorded one after another
-    /// into one submission may share every buffer but their planes.
+    /// into one submission may share every buffer but their planes. They
+    /// are packed as [`GpuPipelines::packing`] says: by default on this
+    /// thread alone, with no rayon work.
     pub fn record_decode(
         &self,
         device: &wgpu::Device,
@@ -460,7 +462,7 @@ impl GpuPipelines {
             options,
             buffers,
             &mut |device, encoder, uploads| {
-                record_uploads(device, encoder, uploads);
+                record_uploads(device, encoder, uploads, self.packing);
                 Ok(())
             },
         )
@@ -588,14 +590,16 @@ pub struct GpuDecoder {
 }
 
 impl GpuDecoder {
-    /// A decoder with its own pipelines, compiled for `device`. Prefer
+    /// A decoder with its own pipelines, compiled for `device`, packing
+    /// uploads in parallel ([`super::Packing::Parallel`]). Prefer
     /// [`GpuDecoder::with_pipelines`] when it shares the device with a
     /// [`super::GpuDeveloper`].
     pub fn new(device: &wgpu::Device) -> Self {
-        Self::with_pipelines(GpuPipelines::new(device))
+        Self::with_pipelines(GpuPipelines::new(device).with_packing(super::Packing::Parallel))
     }
 
-    /// A decoder using shared pipelines (pass a clone to share them).
+    /// A decoder using shared pipelines (pass a clone to share them), and
+    /// their [`GpuPipelines::packing`].
     pub fn with_pipelines(pipelines: GpuPipelines) -> Self {
         let upload = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
         GpuDecoder {
@@ -720,13 +724,14 @@ impl GpuDecoder {
             label: Some("braw transform"),
         });
         let staging = &mut self.staging;
+        let packing = self.pipelines.packing;
         self.pipelines.record_decode_with(
             device,
             &mut encoder,
             c,
             options,
             &buffers,
-            &mut |device, encoder, uploads| staging.record(device, encoder, uploads),
+            &mut |device, encoder, uploads| staging.record(device, encoder, uploads, packing),
         )?;
         queue.submit([encoder.finish()]);
         Ok(GpuFrame {

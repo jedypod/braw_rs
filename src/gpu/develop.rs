@@ -338,13 +338,15 @@ pub struct GpuDeveloper {
 }
 
 impl GpuDeveloper {
-    /// A developer with its own pipelines, compiled for `device`. Prefer
+    /// A developer with its own pipelines, compiled for `device`, packing
+    /// uploads in parallel ([`super::Packing::Parallel`]). Prefer
     /// [`GpuDeveloper::with_pipelines`] when several share the device.
     pub fn new(device: &wgpu::Device) -> Self {
-        Self::with_pipelines(GpuPipelines::new(device))
+        Self::with_pipelines(GpuPipelines::new(device).with_packing(super::Packing::Parallel))
     }
 
-    /// A developer using shared pipelines (pass a clone to share them).
+    /// A developer using shared pipelines (pass a clone to share them), and
+    /// their [`GpuPipelines::packing`].
     /// Scratch buffers are allocated when the first frame is processed.
     pub fn with_pipelines(pipelines: GpuPipelines) -> Self {
         let upload = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
@@ -534,6 +536,7 @@ impl GpuDeveloper {
                 Upload::new(&c0b, &[Part::I16(&frame.chroma[0])]),
                 Upload::new(&c1b, &[Part::I16(&frame.chroma[1])]),
             ],
+            self.pipelines.packing,
         )?;
         let buffers = DevelopBuffers {
             params: self
@@ -879,7 +882,7 @@ impl GpuPipelines {
     /// parameters and tables are uploaded by copies recorded into
     /// `encoder`, so they land in recording order and frames recorded one
     /// after another into one submission may share every buffer but their
-    /// outputs.
+    /// outputs. They are packed as [`GpuPipelines::packing`] says.
     ///
     /// The work runs in bands of `band_rows` rows of the crop, all recorded
     /// here, one after another through the same scratch; the footprint
@@ -977,6 +980,7 @@ impl GpuPipelines {
                     ..Upload::new(&tables_b, &[Part::Bytes(&tables)])
                 },
             ],
+            self.packing,
         );
         // Each band binds its own block through a dynamic offset.
         params_b.size = wgpu::BufferSize::new((PARAMS_WORDS * 4) as u64);

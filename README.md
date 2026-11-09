@@ -147,7 +147,13 @@ application's encoder with the application's buffers, which may be
 regions of one arena; bindings that are too small, misaligned or lack a
 usage are refused with a `GpuError`. Reconstruction runs in row bands
 (`set_band_rows`, `default_band_rows`) so that the lattice method's
-scratch fits the device's limits.
+scratch fits the device's limits. Recording packs its uploads on the
+calling thread, with no rayon work, so it may run under the
+application's own locks; `GpuPipelines::with_packing(Packing::Parallel)`
+packs on the caller's rayon pool instead, faster for large frames but
+only safe where no job of that pool takes such a lock (a thread waiting
+in a rayon join runs other jobs). The convenience types pack in
+parallel.
 
 Entropy decoding stays on the host. A tile is one serial stream: its
 symbols are interleaved over the streams block by block and the DC
