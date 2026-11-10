@@ -47,7 +47,7 @@ pub struct Fixture {
 }
 
 /// Every fixture frame.
-pub const FIXTURES: [Fixture; 27] = [
+pub const FIXTURES: [Fixture; 28] = [
     Fixture {
         name: "ump46k",
         camera_type: "Blackmagic URSA Mini Pro 4.6K",
@@ -425,6 +425,23 @@ pub const FIXTURES: [Fixture; 27] = [
         frame_duration: 1001,
         source: "FP_BMVA_002_Q0.braw",
         source_frame: 0,
+    },
+    // A constant-quality frame on built-in quantisation matrix 1 (every
+    // other fixture uses matrix 0). Its expected decode is the SDK's own
+    // decoded buffer, as the reference decoder gets this matrix wrong.
+    Fixture {
+        name: "ump12k_mother_f1",
+        camera_type: "Blackmagic URSA Mini Pro 12K",
+        variant: 1,
+        manufacturer: "Blackmagic Design",
+        crop_origin: [16.0, 8.0],
+        crop_size: [4096.0, 2160.0],
+        viewing_bmdgen: 5,
+        anamorphic: None,
+        timescale: 24000,
+        frame_duration: 1001,
+        source: "Mother-and-Child.braw",
+        source_frame: 1,
     },
 ];
 
