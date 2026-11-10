@@ -292,6 +292,12 @@ pub fn parse_header(picture: &[u8]) -> Result<FrameHeader> {
     for (i, q) in quant_chroma.iter_mut().enumerate() {
         *q = be16(picture, 0x1100 + 2 * i) as i16;
     }
+    let (quant_select_luma, quant_select_chroma) =
+        (sel(picture[0x24] & 7), sel((picture[0x24] >> 4) & 7));
+    // The four-colour layout has four built-in matrices.
+    if mode == Mode::FourColor && quant_select_luma.max(quant_select_chroma) > 3 {
+        return Err(Error::UnsupportedQuantMatrix(picture[0x24]));
+    }
     Ok(FrameHeader {
         version,
         qscale: picture[9],
@@ -312,8 +318,8 @@ pub fn parse_header(picture: &[u8]) -> Result<FrameHeader> {
         noise_chroma: be16(picture, 0x1e),
         dc_limit_luma,
         dc_limit_chroma,
-        quant_select_luma: sel(picture[0x24] & 7),
-        quant_select_chroma: sel((picture[0x24] >> 4) & 7),
+        quant_select_luma,
+        quant_select_chroma,
         quant_luma,
         quant_chroma,
         seed: [

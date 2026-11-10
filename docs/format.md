@@ -150,9 +150,12 @@ and a quantisation matrix `T`:
 * classic layout: the header matrices at 0x1080/0x1100; an all-zero matrix
   means a flat matrix of 33.
 * banded and four-colour layouts: built-in matrix `sel` (`QUANT_*_M1`,
-  `QUANT_*_M3` in `tables.rs`, 8 matrices each) where `sel` is the header
-  nibble minus one, or 0 when the nibble is 0. Matrix 0 is flat 33
-  (banded) or 35 (four-colour).
+  `QUANT_*_M3` in `tables.rs`) where `sel` is the header nibble minus one,
+  or 0 when the nibble is 0. Matrix 0 is flat 33 (banded) or 35
+  (four-colour). The four-colour layout has four matrices, stored as
+  rows of 12 entries of which the first 8 are used: 8 luma rows (the last
+  two zero) and 6 chroma rows (the first 4 used). Constant-quality
+  recordings select other matrices than 0 from frame to frame.
 * large layout: built-in 12×12 and 6×12 matrices (`QUANT_*_M2`), flat 50
   for selector 0.
 

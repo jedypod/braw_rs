@@ -29,6 +29,9 @@ pub enum Error {
         /// Codec mode.
         mode: u8,
     },
+    /// The header selects a built-in quantisation matrix the layout lacks
+    /// (the selector byte, luma in the low nibble, chroma in the high).
+    UnsupportedQuantMatrix(u8),
     /// The frame geometry is inconsistent (zero or unaligned sizes, too many tiles).
     BadGeometry(&'static str),
     /// A tile's stream offsets do not fit inside the frame.
@@ -68,6 +71,9 @@ impl fmt::Display for Error {
                     f,
                     "unsupported layout: version {version}, {streams} streams, mode {mode}"
                 )
+            }
+            Error::UnsupportedQuantMatrix(s) => {
+                write!(f, "unsupported quantisation matrix selector {s:#04x}")
             }
             Error::BadGeometry(s) => write!(f, "bad frame geometry: {s}"),
             Error::TileOutOfBounds { tile } => write!(f, "tile {tile} lies outside the frame"),

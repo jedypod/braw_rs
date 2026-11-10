@@ -94,10 +94,15 @@ impl Quant {
                 QUANT_LUMA_M1[64 * h.quant_select_luma as usize..][..64].to_vec(),
                 QUANT_CHROMA_M1[32 * h.quant_select_chroma as usize..][..32].to_vec(),
             ),
-            Mode::FourColor => (
-                QUANT_LUMA_M3[64 * h.quant_select_luma as usize..][..64].to_vec(),
-                QUANT_CHROMA_M3[32 * h.quant_select_chroma as usize..][..32].to_vec(),
-            ),
+            // Rows of 12 entries, of which the first 8 are used.
+            Mode::FourColor => {
+                let ty = &QUANT_LUMA_M3[96 * h.quant_select_luma as usize..][..96];
+                let tc = &QUANT_CHROMA_M3[72 * h.quant_select_chroma as usize..][..72];
+                (
+                    (0..64).map(|k| ty[12 * (k / 8) + k % 8]).collect(),
+                    (0..32).map(|k| tc[12 * (k / 8) + k % 8]).collect(),
+                )
+            }
             Mode::Large => unreachable!(),
         };
         let mut qy = [0f32; 64];
@@ -154,6 +159,24 @@ mod tests {
         assert_eq!(dequant(-1, 337920), -5);
         assert_eq!(dequant(3, 337920), 15);
         assert_eq!(dequant(10, 337920), 52);
+    }
+
+    #[test]
+    fn four_colour_matrices_are_rows_of_twelve() {
+        // Four matrices each; luma rows 6 and 7 are zero, the 6-wide band.
+        assert_eq!(
+            (QUANT_LUMA_M3.len(), QUANT_CHROMA_M3.len()),
+            (4 * 96, 4 * 72)
+        );
+        for m in QUANT_LUMA_M3.chunks_exact(96) {
+            assert!(m[72..].iter().all(|&v| v == 0), "{m:?}");
+            assert!(m[..72].iter().all(|&v| v >= 35), "{m:?}");
+        }
+        assert!(QUANT_CHROMA_M3.iter().all(|&v| v >= 35));
+        // Matrix 0 is flat 35; matrix 1 starts as the SDK's table does.
+        assert!(QUANT_LUMA_M3[..72].iter().all(|&v| v == 35));
+        assert_eq!(QUANT_LUMA_M3[96..104], [40, 37, 35, 35, 43, 54, 68, 68]);
+        assert_eq!(QUANT_CHROMA_M3[72..80], [38, 36, 36, 38, 43, 49, 53, 65]);
     }
 
     #[test]
